@@ -8,7 +8,7 @@
 //   阈值: 135 CNY，毛线判定 'пряж'
 
 import assert from 'node:assert/strict';
-import { planOrderSplit, evaluateOrder, SPLIT_THRESHOLD } from '../lib/yarn-split-planner.js';
+import { planOrderSplit, evaluateOrder, SPLIT_THRESHOLD, isUnsplittableStatus, UN_SPLITTABLE_STATUSES } from '../lib/yarn-split-planner.js';
 
 const PRYAJA = 'Пряжа кид мохер, 4 мотка'; // 马海毛名字（含 пряж）
 const ALPACA_NAME = 'Пряжа из шерсти альпаки для вязания'; // 羊驼毛名字
@@ -197,6 +197,41 @@ function mkProd(sku, offer_id, name, qty, price) {
   assert.equal(evaluateOrder({ products: [mkProd(1, 'x', PRYAJA, 3, 45)] }).eligible, false); // 135 不拆
   assert.equal(evaluateOrder({ products: [mkProd(1, 'x', PRYAJA, 4, 45)] }).eligible, true);  // 180 拆
   console.log('evaluateOrder boundary OK');
+}
+
+// ============== Case 12: 状态黑名单（v2.2.9.231）==============
+//   回归：2026-11-30 两张订单 Ozon 后台仍在「等待备货」Tab，但 API 返回 acceptance_in_progress，
+//   旧硬锁 awaiting_packaging 导致被整体跳过。改为黑名单后应放行。
+{
+  // 明确可继续备货/发货/拆分的状态 → false（放行）
+  for (const s of [
+    'awaiting_packaging',       // 待备货
+    'acceptance_in_progress',   // 验收中（本次修复的核心场景）
+    'awaiting_deliver',         // 待发运
+    'awaiting_registration',    // 待登记
+    '',                         // 未知状态也放行，交 Ozon 终判
+    undefined,
+    null,
+  ]) {
+    assert.equal(isUnsplittableStatus(s), false, `${s} 应放行`);
+  }
+  // 明确不可拆分的状态 → true
+  for (const s of [
+    'cancelled', 'canceled',
+    'delivered', 'delivering', 'arbitration',
+    'not_accepted', 'returned_to_seller', 'driver_pickup',
+    'CANCELLED', 'Delivered',  // 大小写
+  ]) {
+    assert.equal(isUnsplittableStatus(s), true, `${s} 应拦截`);
+  }
+  // 黑名单本身是 Set 且包含关键终态
+  assert.ok(UN_SPLITTABLE_STATUSES instanceof Set);
+  assert.ok(UN_SPLITTABLE_STATUSES.has('cancelled'));
+  assert.ok(UN_SPLITTABLE_STATUSES.has('delivered'));
+  // 回归：acceptance_in_progress 一定不在黑名单里
+  assert.ok(!UN_SPLITTABLE_STATUSES.has('acceptance_in_progress'),
+    'acceptance_in_progress 必须放行（回归 v2.2.9.231）');
+  console.log('Case 12 OK: isUnsplittableStatus 黑名单正确');
 }
 
 console.log('\nAll yarn-split-planner tests passed');

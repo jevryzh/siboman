@@ -24,6 +24,30 @@ import { classifyColor, extractColor, isYarnName } from './yarn-kinds.js';
 
 export const SPLIT_THRESHOLD = 135;
 
+// Accio Work (2026-12-03) v2.2.9.231 拆单状态黑名单：
+//   只挡明显不可逆/已到后端环节的 Ozon posting status；其余状态放行，
+//   由 /v4/posting/fbs/ship 做最终裁决，execute 失败会写入 app_order_ship_events。
+//   背景：旧版硬锁 awaiting_packaging，导致 Ozon 后台「等待备货」Tab 里
+//   但 API 已返回 acceptance_in_progress（验收中，仓库尚未收货）的订单整体
+//   被跳过，用户以为规则没触发。
+export const UN_SPLITTABLE_STATUSES = new Set([
+  "cancelled", "canceled",   // 取消
+  "delivered",               // 已送达
+  "delivering",              // 派送中
+  "arbitration",             // 争议中
+  "not_accepted",            // 仓库拒收
+  "returned_to_seller",      // 已退回卖家
+  "driver_pickup",           // 已被司机揽收
+]);
+
+/**
+ * 判断 Ozon posting 当前状态是否明确不可拆分。
+ * 为 true 时上游应直接跳过并给出理由；为 false 时继续走 planOrderSplit 判定。
+ */
+export function isUnsplittableStatus(status) {
+  return UN_SPLITTABLE_STATUSES.has(String(status || "").toLowerCase());
+}
+
 /**
  * 判断一张订单是否候选拆单。
  * @param {object} order { posting_number, products: [{sku, name, offer_id, quantity, price:{amount}}] }

@@ -25,7 +25,7 @@ import { createOrderSync } from "./lib/order-sync.js";
 import { sortYarnOrderRows } from "./lib/yarn-order-sort.js";
 import { buildOrderedYarnLabels } from "./lib/yarn-label-export.js";
 import { buildYarnRangeXlsx } from "./lib/yarn-range-export.js";
-import { planOrderSplit, SPLIT_THRESHOLD as YARN_SPLIT_THRESHOLD } from "./lib/yarn-split-planner.js";
+import { planOrderSplit, SPLIT_THRESHOLD as YARN_SPLIT_THRESHOLD, isUnsplittableStatus } from "./lib/yarn-split-planner.js";
 import { YARN_KINDS, extractColor as extractYarnColor, classifyColor as classifyYarnColor } from "./lib/yarn-kinds.js";
 import {
   BUILTIN_CATEGORY_TREE,
@@ -18469,9 +18469,14 @@ app.post("/api/seller/orders/yarn-split/preview", requireAuth, async (req, res, 
         continue;
       }
       const curStatus = String(row.status || row.display_status || "").toLowerCase();
-      if (curStatus !== "awaiting_packaging") {
+      // Accio Work (2026-12-03) v2.2.9.231 拆单状态过滤改为黑名单：
+      //   旧版硬锁 curStatus === 'awaiting_packaging'，导致 Ozon 后台仍在「等待备货」Tab
+      //   但 API 已返回 acceptance_in_progress（验收中，货尚未到仓）的订单被整体跳过。
+      //   现调用 lib/yarn-split-planner.js:isUnsplittableStatus，只挡明确不可逆/到后端环节
+      //   的状态，其余放行由 Ozon API 终判；execute 失败会写入 app_order_ship_events。
+      if (isUnsplittableStatus(curStatus)) {
         items.push({ posting_number: pn, store_id: row.store_id, status: curStatus, skipped: true,
-          reason: `订单状态 ${curStatus || "未知"}，不是待备货` });
+          reason: `订单状态 ${curStatus}，已不可拆分` });
         continue;
       }
       const payload = row.payload || {};
