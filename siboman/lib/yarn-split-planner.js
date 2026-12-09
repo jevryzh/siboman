@@ -20,7 +20,9 @@
 //
 // Not opinion: 阈值 SPLIT_THRESHOLD 做成常量 export，上层可按需调整。
 
-import { classifyColor, extractColor, isYarnName } from './yarn-kinds.js';
+// v2.2.9.232：拆单判定从 isYarnName 升级到 isYarnProduct，自动继承 SKU 黑名单
+// （例如 GYS-* 眼罩商品即便名字含 "пряж" 子串也不会被当成毛线进入拆单流程）。
+import { classifyColor, extractColor, isYarnProduct } from './yarn-kinds.js';
 
 export const SPLIT_THRESHOLD = 135;
 
@@ -66,7 +68,7 @@ export function evaluateOrder(order) {
     const price = Number(p?.price?.amount || 0);
     total_qty += qty;
     total_price += qty * price;
-    if (isYarnName(p?.name)) has_yarn = true;
+    if (isYarnProduct(p)) has_yarn = true;
   }
   if (!has_yarn) return { eligible: false, reason: '非毛线订单', total_price, total_qty, is_yarn: false };
   if (total_price <= SPLIT_THRESHOLD) {
@@ -87,7 +89,7 @@ function flattenToUnits(products) {
     const price = Number(p?.price?.amount || 0);
     const offer_id = String(p?.offer_id || '');
     const name = String(p?.name || '');
-    const is_yarn = isYarnName(name);
+    const is_yarn = isYarnProduct(p);
     let kind = 'nonyarn';
     let color = '';
     if (is_yarn) {

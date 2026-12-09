@@ -29,6 +29,34 @@ assert.equal(isYarnProduct({ name: "Пряжа из шерсти альпаки"
 assert.equal(isYarnProduct({ name: "ПРЯЖА" }), true);
 assert.equal(isYarnProduct({ name: "Hat" }), false);
 assert.equal(isYarnProduct({}), false);
+// v2.2.9.232 回归：俄文词形误伤 —— "напряжения" 含 "пряж" 子串，但不是毛线
+assert.equal(
+  isYarnProduct({ name: "Маска для снятия напряжения и восстановления, повязка на глаза" }),
+  false,
+  "напряжения(紧张的属格)含 пряж 子串，词边界应将其排除"
+);
+assert.equal(
+  isYarnProduct({ name: "Крем для снятия напряжённости кожи" }),
+  false,
+  "напряжённости 同样含 пряж 子串，词边界应将其排除"
+);
+// v2.2.9.232 回归：SKU 黑名单 —— 即便名字恰好匹中，GYS-* 也判非毛线
+assert.equal(
+  isYarnProduct({ name: "Пряжа", offer_id: "GYS-nznb1s-1785986021" }),
+  false,
+  "GYS-* 系列是眼罩等非毛线商品，即便名字含 пряж 也必须排除"
+);
+assert.equal(
+  isYarnProduct({ name: "Пряжа", offer_id: "gys-abcdef-123" }),
+  false,
+  "GYS 前缀黑名单大小写不敏感"
+);
+// 保险：正常毛线订单带 offer_id 不受影响
+assert.equal(
+  isYarnProduct({ name: "Пряжа кид мохер", offer_id: "jz-260624fwg3-4736604207-01" }),
+  true,
+  "常规毛线 offer_id 不在黑名单，应判定为毛线"
+);
 
 // 4. aggregateYarnRange + buildSkuRows + 核心换算
 const sampleOrders = [

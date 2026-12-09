@@ -11,6 +11,9 @@ import {
   classifyOfferId,
   colorKind,
   isYarnName,
+  isNonYarnOfferId,
+  isYarnProduct,
+  NON_YARN_OFFER_PREFIXES,
 } from '../lib/yarn-kinds.js';
 import { sortYarnOrderRows } from '../lib/yarn-order-sort.js';
 
@@ -69,6 +72,58 @@ assert.equal(colorKind(''), 'unknown');
 assert.equal(isYarnName('Пряжа кид мохер,БОРДОВЫЙ'), true, '俄文 пряж 关键词');
 assert.equal(isYarnName('ПРЯЖА из шерсти альпаки'), true, '大小写不敏感');
 assert.equal(isYarnName('T-shirt cotton'), false, '非毛线商品');
+
+// v2.2.9.232：词边界 —— 俄文 пряж 子串被同词根无关词误伤
+// 真实事故样本：Маска для снятия напряжения и восстановления, повязка на глаза
+//   （放松修复眼罩）里 "напряжения" 含 "пряж" 子串，旧实现误判为毛线。
+assert.equal(
+  isYarnName('Маска для снятия напряжения и восстановления, повязка на глаза'),
+  false,
+  'напряжения (紧张的属格) 含 пряж 子串，词边界约束下不应匹中'
+);
+assert.equal(isYarnName('напряжение'), false, 'напряжение 不是毛线');
+assert.equal(isYarnName('напряжённый'), false, 'напряжённый 不是毛线');
+assert.equal(isYarnName('упряжка'), false, 'упряжка (挽具) 不是毛线');
+// 边界正向：前面是空白 / 标点 / 行首，仍应命中
+assert.equal(isYarnName('Купить пряжу онлайн'), true, '前面是空格，正常命中');
+assert.equal(isYarnName('пряжа'), true, '行首直接命中');
+assert.equal(isYarnName('Товар: Пряжа мохер'), true, '前面是冒号+空格');
+
+// ---------- isNonYarnOfferId ----------
+assert.ok(Array.isArray(NON_YARN_OFFER_PREFIXES) && NON_YARN_OFFER_PREFIXES.length > 0,
+  '至少有一条非毛线 SKU 前缀黑名单（当前 GYS-*）');
+assert.equal(isNonYarnOfferId('GYS-nznb1s-1785986021'), true, 'GYS- 眼罩系列命中黑名单');
+assert.equal(isNonYarnOfferId('gys-abcdef-123'), true, '前缀大小写不敏感');
+assert.equal(isNonYarnOfferId('jz-260624fwg3-4736604207-01'), false, '常规毛线 offer_id 不命中');
+assert.equal(isNonYarnOfferId('ALPACA-YARN-W023-2PCS'), false, '羊驼毛 SKU 不命中');
+assert.equal(isNonYarnOfferId(''), false, '空值不命中');
+assert.equal(isNonYarnOfferId(null), false, 'null 不命中');
+
+// ---------- isYarnProduct（名字 + SKU 黑名单组合判定）----------
+// 正常毛线：名字 + 常规 offer_id
+assert.equal(
+  isYarnProduct({ name: 'Пряжа кид мохер', offer_id: 'jz-260624fwg3-4736604207-01' }),
+  true, '常规毛线商品'
+);
+// 名字含 пряж 子串但是误伤词 —— L1 挡住
+assert.equal(
+  isYarnProduct({
+    name: 'Маска для снятия напряжения и восстановления, повязка на глаза',
+    offer_id: 'GYS-nznb1s-1785986021'
+  }),
+  false, 'L1 (词边界) 先挡住眼罩名字'
+);
+// 名字刚好命中 пряж（例如供应商关键词堆砌），但 SKU 在黑名单 —— L3 挡住
+assert.equal(
+  isYarnProduct({ name: 'Пряжа', offer_id: 'GYS-xxx-123' }),
+  false, 'L3 (SKU 黑名单) 挡住 GYS 系列即便名字命中'
+);
+// 单独 isYarnName 兼容：只传 name 等价于旧行为
+assert.equal(isYarnProduct({ name: 'Пряжа мохер' }), true, '只给 name 时等价于 isYarnName');
+assert.equal(isYarnProduct({ name: 'Hat' }), false);
+assert.equal(isYarnProduct(null), false);
+assert.equal(isYarnProduct(undefined), false);
+assert.equal(isYarnProduct({}), false);
 
 // ---------- 排序器按 kind 分段 ----------
 // 构造混合测试样本：

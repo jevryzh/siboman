@@ -25,8 +25,11 @@
 
 // fflate 延迟到 buildYarnRangeXlsx 内按需 import，避免本地无依赖时阻塞纯函数单元测试
 
+// v2.2.9.232：毛线名识别 + SKU 黑名单统一下沉到 yarn-kinds.js，
+// 本文件复用 isYarnProduct，保证拆单 / 拣货 / 区间统计规则一致。
+import { isYarnProduct as _isYarnProduct } from "./yarn-kinds.js";
+
 // ---------- 常量 ----------
-const YARN_NAME_RE = /пряж/i;
 export const MOHAR_PER_QTY = 4;     // 马海毛：1 绞 = 4 根
 export const ALPACA_PER_QTY = 2;    // 羊驼毛：1 绞 = 2 根
 export const MOHAR_UNIT_PRICE = 3.3;
@@ -57,9 +60,10 @@ export function colorKind(color) {
   return "unknown";
 }
 
-// 是否毛线商品
+// 是否毛线商品（v2.2.9.232 起转发到 yarn-kinds.js 统一实现：
+// 带词边界的 YARN_NAME_RE + SKU 黑名单 NON_YARN_OFFER_PREFIXES）
 export function isYarnProduct(p) {
-  return YARN_NAME_RE.test(String(p?.name || ""));
+  return _isYarnProduct(p);
 }
 
 // ---------- 聚合 ----------

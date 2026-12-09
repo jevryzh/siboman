@@ -1,20 +1,50 @@
-// Accio Work (2026-11-17) v2.2.9.226
-// 毛线种类配置中心 —— 拣货单、标签、区间统计都从这里读取规则，
-// 保证三处的色号识别/分类/换算 100% 一致。
+// Accio Work (2026-12-09) v2.2.9.232
+// 毛线种类配置中心 —— 拣货单、标签、区间统计、拆单都从这里读取规则，
+// 保证多处的色号识别/分类/换算 100% 一致。
 //
 // 未来新增毛线种类（比如人造丝 #R+N、麻线 #M+N）：
 //   只需在 YARN_KINDS 数组里追加一条，所有导出接口自动识别。
 //   颜色正则应和其他种类互斥；同一色号只能匹配一种 kind。
 //
 // 导出的核心能力：
-//   - YARN_KINDS           : 配置数组
-//   - getYarnKindByCode    : 按 code 取配置
-//   - extractColor         : 从 offer_id 抽色号（和 yarn-range-export.js 同款）
-//   - classifyColor        : 色号 → { kind, color }（kind=null 表示 unknown）
-//   - isYarnName           : 商品名是否含毛线关键词（俄文 пряж）
+//   - YARN_KINDS                 : 配置数组
+//   - getYarnKindByCode          : 按 code 取配置
+//   - extractColor               : 从 offer_id 抽色号（和 yarn-range-export.js 同款）
+//   - classifyColor              : 色号 → { kind, color }（kind=null 表示 unknown）
+//   - isYarnName                 : 商品名是否含毛线关键词（俄文 пряж；带词边界避免 напряжения 等误伤）
+//   - isNonYarnOfferId           : SKU 前缀黑名单（例如 GYS-* 眼罩系列）
+//   - isYarnProduct              : 推荐入口；既看商品名又看 SKU 黑名单
+//
+// v2.2.9.232 变更：
+//   1) YARN_NAME_RE 加前词边界，避免 напряжения / напряжённый 等含 "пряж" 子串的无关俄文词被误判。
+//   2) 新增 SKU 前缀黑名单 NON_YARN_OFFER_PREFIXES（当前仅 GYS-，用于眼罩等非毛线商品）。
+//   3) 新增 isYarnProduct(p)，作为所有调用方（区间统计 / 拆单 / 拣货）推荐使用的毛线判定入口。
 
 // 毛线商品名识别（俄文：пряжа = 毛线）
-export const YARN_NAME_RE = /пряж/i;
+// 前词边界 (?<![А-Яа-яЁё])：保证 "пряж" 前面不是俄文字母，
+// 从而排除 напряжения / напряжённый / упряжка 这类正好含 "пряж" 子串的无关词。
+// 保留 /i 以兼容 ПРЯЖА / Пряжа 等大小写变体。
+export const YARN_NAME_RE = /(?<![А-Яа-яЁё])пряж/i;
+
+// SKU 前缀黑名单：这些 offer_id 前缀对应的商品一定不是毛线，
+// 即便商品名里恰好含 "пряж"（供应商蹭关键词、同音词等），也必须排除。
+// 维护规则：发现新的"名字含 пряж 但不是毛线"的系列时，在这里追加前缀。
+export const NON_YARN_OFFER_PREFIXES = [
+  /^GYS-/i,   // 眼罩、放松用品（如 GYS-nznb1s-*）
+];
+
+/**
+ * 判断一个 offer_id 是否命中"非毛线 SKU 前缀黑名单"。
+ * 命中即可直接判定非毛线，无需再看商品名。
+ */
+export function isNonYarnOfferId(offerId) {
+  const s = String(offerId || "");
+  if (!s) return false;
+  for (const re of NON_YARN_OFFER_PREFIXES) {
+    if (re.test(s)) return true;
+  }
+  return false;
+}
 
 // -------- 种类配置 --------
 export const YARN_KINDS = [
@@ -89,9 +119,24 @@ export function classifyOfferId(offerId) {
   return classifyColor(extractColor(offerId));
 }
 
-// 商品名是否含毛线关键词
+// 商品名是否含毛线关键词（俄文 пряж；带词边界，不会被 напряжения 等词误伤）
 export function isYarnName(name) {
   return YARN_NAME_RE.test(String(name || ""));
+}
+
+/**
+ * 推荐入口：判断一个商品行是否毛线。
+ * 规则：
+ *   1) 若 offer_id 命中 SKU 前缀黑名单（例如 GYS-* 眼罩） → 立即判非毛线
+ *   2) 否则按商品名 isYarnName 判定
+ * 入参可以是 { name, offer_id } 结构体，也可以是只带 name 的旧结构（此时等价于 isYarnName）。
+ * 所有调用方（区间统计 / 拆单 / 拣货）应优先使用本函数，
+ * 以便后续新增黑名单规则时统一生效。
+ */
+export function isYarnProduct(p) {
+  if (!p) return false;
+  if (isNonYarnOfferId(p.offer_id)) return false;
+  return isYarnName(p.name);
 }
 
 // 兼容 yarn-range-export.js 老接口（返回字符串 code）
