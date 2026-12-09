@@ -12,13 +12,38 @@
  *   - diagnose action
  */
 
-const VERSION = "2.2.9.215";
+const VERSION = "2.2.9.216";
 const OZON_FRONTEND_ORIGIN = "https://www.ozon.ru";
 const OZON_PRODUCT_URL = (sku) => `https://www.ozon.ru/product/${sku}/`;
 const OPI_BASE_URL = "https://api-seller.ozon.ru";
 const ERP_BACKEND_ORIGIN = "https://test.renwz.cn";  // ERP 后端 (拿凭证)
 const MTOP_URL = "https://h5api.m.1688.com/h5/mtop.relationrecommend.wirelessrecommend.recommend/2.0/";
 const MTOP_APP_KEY = "12574478";
+
+// Accio Work (2026-12-03) v2.2.9.216 —— 卖家后台多域名支持
+//   背景：卖家后台新增域名 seller.lotmi-market.com（与 seller.lotmi.cn、
+//        seller.ozon.ru、ozonru.cn 功能等价，页面路径结构一致）。
+//        旧版把 seller.ozon.ru 写死在 tab 查询/创建/注入/mainifest 里，
+//        在 lotmi 域名下会报：
+//        「Cannot access contents of url ... Extension manifest must request
+//          permission to access this host.」
+//   策略：维护域名集合，查询 tab 时遍历所有域名，新建 tab 时取第一个可用域名。
+//        保持旧域名兼容，不做替换。
+const SELLER_HOSTS = [
+  "seller.ozon.ru",
+  "seller.ozonru.cn",
+  "seller.lotmi.cn",
+  "seller.lotmi-market.com",
+];
+// 默认打开用的域名（新建 tab / 导航回卖家后台时使用）
+const SELLER_PRIMARY_HOST = SELLER_HOSTS[0];
+// tab 查询用的 match pattern 列表
+const SELLER_TAB_PATTERNS = SELLER_HOSTS.map((h) => `*://${h}/*`);
+// 判定 hostname 是否为卖家后台的域名
+const SELLER_HOST_RE = new RegExp(
+  "(^|\\.)(" + SELLER_HOSTS.map((h) => h.replace(/\./g, "\\.")).join("|") + ")$",
+  "i"
+);
 const WORKER_NAME = `zhumeng-plugin-${chrome.runtime.id.slice(0, 8)}`;
 let sourcingBusy = false;
 let sourcingQueueLoopStarted = false;
@@ -238,18 +263,18 @@ async function removeTabWithRetry(tabId, label = "关闭标签页") {
 //   售价不走采集(门户不带价)，由批量上架页行价格/批量售价填写。
 //   无任何 ozon tab 时自动创建一个 seller.ozon.ru 后台 tab(active:false, 不打扰)并常驻复用。
 async function ensureSellerPortalTabForSilent() {
-  const tabs = await chrome.tabs.query({ url: ["*://*.ozon.ru/*"] }).catch(() => []);
+  const tabs = await chrome.tabs.query({ url: SELLER_TAB_PATTERNS }).catch(() => []);
   const usable = tabs.find(t => t.status === "complete") || tabs[0];
   if (usable?.id) return usable.id;
-  const tab = await createTabWithRetry({ url: "https://seller.ozon.ru/", active: false }, "打开 seller.ozon.ru 后台页");
-  try { await waitForTabComplete(tab.id, 30000); } catch (e) { console.warn(`[SW ${VERSION}] seller.ozon.ru 后台 tab 加载等待: ${e.message}`); }
+  const tab = await createTabWithRetry({ url: `https://${SELLER_PRIMARY_HOST}/`, active: false }, "打开卖家后台页");
+  try { await waitForTabComplete(tab.id, 30000); } catch (e) { console.warn(`[SW ${VERSION}] 卖家后台 tab 加载等待: ${e.message}`); }
   return tab.id;
 }
 
 async function collectSkuSilent(sku, storeIds = []) {
   const data = {};
   const companyId = await getSellerCompanyId();
-  if (!companyId) throw new Error("未找到 sc_company_id cookie，请确认 seller.ozon.ru 已登录并选中店铺");
+  if (!companyId) throw new Error("未找到 sc_company_id cookie，请确认卖家后台已登录并选中店铺");
   const portalTabId = await ensureSellerPortalTabForSilent();
   await enrichFromSellerPortalBundle(data, sku, portalTabId);  // search → bundle → 组装 attributes/images/weight/类目/富文本
   data._plugin_version = VERSION;
@@ -3849,16 +3874,18 @@ async function getSellerCompanyId() {
 
   // v2.2.9.19: Chrome 有时按 url 读不到 sc_company_id，但按 name 或页面 document.cookie 能读到。
   // My ERP 也会从 seller 页面 cookie 兜底；这里保持一致，避免已登录却误报未登录。
-  let value = readCookieValue(await chrome.cookies.getAll({ url: "https://seller.ozon.ru/", name: "sc_company_id" }));
-  if (value) return value;
+  let value = "";
+  for (const h of SELLER_HOSTS) {
+    value = readCookieValue(await chrome.cookies.getAll({ url: `https://${h}/`, name: "sc_company_id" }));
+    if (value) return value;
+  }
 
   value = readCookieValue(await chrome.cookies.getAll({ name: "sc_company_id" }));
   if (value) return value;
 
-  const tabs = await chrome.tabs.query({ url: ["https://seller.ozon.ru/*", "https://*.ozon.ru/*"] }).catch(() => []);
+  const tabs = await chrome.tabs.query({ url: SELLER_TAB_PATTERNS }).catch(() => []);
   const sellerTabs = [
-    ...tabs.filter(t => /^https:\/\/seller\.ozon\.ru\//i.test(t.url || "")),
-    ...tabs.filter(t => /^https:\/\/([^/]+\.)?ozon\.ru\//i.test(t.url || "") && !/^https:\/\/seller\.ozon\.ru\//i.test(t.url || "")),
+    ...tabs.filter(t => SELLER_HOST_RE.test((() => { try { return new URL(String(t.url || "")).hostname; } catch { return ""; } })())),
   ];
   for (const tab of sellerTabs) {
     try {
@@ -3881,7 +3908,9 @@ async function fetchSellerPortalViaOzonTab(path, body, opts = {}) {
   const timeoutMs = opts.timeoutMs || 30000;
   const urlPrefix = opts.urlPrefix !== undefined ? opts.urlPrefix : "/api/v1";
   const preferTabId = opts.preferTabId || null;
-  const isOzonUrl = (u) => /^https?:\/\/([^/]+\.)?ozon\.ru\//i.test(u || "");
+  const isOzonUrl = (u) => {
+    try { return SELLER_HOST_RE.test(new URL(String(u || "")).hostname); } catch { return false; }
+  };
   let target = null;
   if (preferTabId) {
     try {
@@ -3890,19 +3919,23 @@ async function fetchSellerPortalViaOzonTab(path, body, opts = {}) {
     } catch {}
   }
   if (!target) {
-    const tabs = await chrome.tabs.query({ url: ["*://*.ozon.ru/*"] });
+    const tabs = await chrome.tabs.query({ url: SELLER_TAB_PATTERNS });
     target = tabs.find(t => t.status === "complete" && t.active)
       || tabs.find(t => t.status === "complete")
       || tabs[0]
       || null;
   }
-  if (!target) throw new Error("无可用 ozon.ru 标签页，无法调用 seller portal");
+  if (!target) throw new Error("无可用卖家后台标签页，无法调用 seller portal");
+  // 接口 host 必须和目标标签页同域名，否则跨域 fetch 会失败
+  const targetHost = (() => {
+    try { return new URL(String(target.url || "")).hostname; } catch { return SELLER_PRIMARY_HOST; }
+  })();
 
   const doFetch = async (apiPath, reqBody, timeout, prefix) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
-      const resp = await fetch("https://seller.ozon.ru" + (prefix || "/api/v1") + apiPath, {
+      const resp = await fetch(`https://${targetHost}` + (prefix || "/api/v1") + apiPath, {
         method: "POST",
         credentials: "include",
         signal: controller.signal,
@@ -3911,7 +3944,7 @@ async function fetchSellerPortalViaOzonTab(path, body, opts = {}) {
       });
       clearTimeout(timer);
       if (resp.redirected && /\/(signin|login)/i.test(resp.url || "")) {
-        return { ok: false, status: 401, error: "seller 登录态已过期，请重新登录 seller.ozon.ru" };
+        return { ok: false, status: 401, error: "seller 登录态已过期，请重新登录卖家后台" };
       }
       const text = await resp.text();
       let json = null;
@@ -4472,7 +4505,7 @@ function extractPortalCategoryLvl3Name(sourceVariant) {
 
 async function portalImportItems(importItems, preferTabId) {
   const companyId = await getSellerCompanyId();
-  if (!companyId) throw new Error("未找到 sc_company_id cookie，请确认 seller.ozon.ru 已登录并选中目标店铺");
+  if (!companyId) throw new Error("未找到 sc_company_id cookie，请确认卖家后台已登录并选中目标店铺");
   const rawList = Array.isArray(importItems) ? importItems : [importItems];
   if (!rawList.length) throw new Error("portalImport 没有可提交商品");
   // v2.2.9.100: 每个 SKU 独立一个 bundle 提交 — 实测 Ozon 一个 bundle 塞多个商品时每组只创建 1 个，
@@ -4748,7 +4781,7 @@ function extractRichContentFromSellerBundleStates(states) {
 
 async function enrichFromSellerPortalBundle(data, sku, preferTabId) {
   const companyId = await getSellerCompanyId();
-  if (!companyId) throw new Error("未找到 sc_company_id cookie，请确认 seller.ozon.ru 已登录并选中店铺");
+  if (!companyId) throw new Error("未找到 sc_company_id cookie，请确认卖家后台已登录并选中店铺");
   const searchResp = await fetchSellerPortalViaOzonTab("/search", {
     company_id: String(companyId),
     need_total: true,
@@ -5903,7 +5936,7 @@ async function collectRichContentFromOzonPage(sku) {
 // 列出所有卖家后台标签页（多店铺时每个店一个标签页，不能只取第一个）
 async function listSellerTabs() {
   const found = [];
-  for (const pattern of ["*://seller.ozon.ru/*", "*://*.ozonru.cn/*"]) {
+  for (const pattern of SELLER_TAB_PATTERNS) {
     const tabs = await chrome.tabs.query({ url: pattern });
     for (const tab of tabs || []) if (tab.id && !found.some((item) => item.id === tab.id)) found.push(tab);
   }
@@ -5912,18 +5945,18 @@ async function listSellerTabs() {
 
 // 找一个已登录的卖家后台标签页；没有就后台开一个，不抢焦点
 async function ensureSellerTab() {
-  for (const pattern of ["*://seller.ozon.ru/*", "*://*.ozonru.cn/*"]) {
+  for (const pattern of SELLER_TAB_PATTERNS) {
     const tabs = await chrome.tabs.query({ url: pattern });
     if (tabs && tabs.length) return tabs[0];
   }
-  const tab = await chrome.tabs.create({ url: "https://seller.ozon.ru/app/returns/main", active: false });
+  const tab = await chrome.tabs.create({ url: `https://${SELLER_PRIMARY_HOST}/app/returns/main`, active: false });
   await sleep(6000);
   const login = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: () => location.href,
   }).catch(() => null);
   const href = String(login?.[0]?.result || "");
-  if (/signin|registration/.test(href)) throw new Error("卖家后台未登录，请先在浏览器登录 seller.ozon.ru");
+  if (/signin|registration/.test(href)) throw new Error("卖家后台未登录，请先在浏览器登录卖家后台");
   return tab;
 }
 
@@ -5941,7 +5974,14 @@ async function notifyErpProgress(payload) {
 // 按单号打开「退货和取消」并取那一行（模式/状态日期/状态）
 async function extractCancelRow(tabId, posting) {
   const filters = encodeURIComponent(JSON.stringify([{ single: { field: "PostingNumber", value: posting } }]));
-  const url = `https://seller.ozon.ru/app/returns/main?tab=90&sort=StatusDate&sortingType=Desc&filters=${filters}`;
+  // 保持标签页当前所在的卖家后台域名，避免跨域跳转导致 cookie 失效
+  let host = SELLER_PRIMARY_HOST;
+  try {
+    const t = await chrome.tabs.get(tabId);
+    const hn = new URL(String(t?.url || "")).hostname;
+    if (SELLER_HOST_RE.test(hn)) host = hn;
+  } catch (_e) { /* 拿不到就退回主域名 */ }
+  const url = `https://${host}/app/returns/main?tab=90&sort=StatusDate&sortingType=Desc&filters=${filters}`;
   try { await chrome.tabs.update(tabId, { url }); } catch (_e) { return null; }
   for (let attempt = 0; attempt < 14; attempt += 1) {
     await sleep(700);
@@ -5978,8 +6018,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         const jar = new Map();
-        let host = "seller.ozon.ru";
-        for (const domain of ["ozon.ru", "ozon.com", "ozonru.cn"]) {
+        let host = SELLER_PRIMARY_HOST;
+        let lotmiHostSet = false;
+        // Accio Work (2026-12-03) v2.2.9.216：cookie 探测域加入 lotmi 两家域名
+        const COOKIE_DOMAINS = ["ozon.ru", "ozon.com", "ozonru.cn", "lotmi.cn", "lotmi-market.com"];
+        for (const domain of COOKIE_DOMAINS) {
           let list = [];
           try { list = await chrome.cookies.getAll({ domain }); } catch (_e) { list = []; }
           for (const cookie of list || []) {
@@ -5987,6 +6030,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             jar.set(cookie.name, `${cookie.name}=${cookie.value}`);
             // 中国站店铺的会话在 ozonru.cn 上，接口域名要跟着换
             if (domain === "ozonru.cn" && cookie.name === "__Secure-access-token" && !jar.has("__ozon_ru_token")) host = "seller.ozonru.cn";
+            // lotmi 系域名的会话 → 接口域名跟着换成对应 lotmi 域名
+            if ((domain === "lotmi.cn" || domain === "lotmi-market.com")
+              && cookie.name === "__Secure-access-token"
+              && !lotmiHostSet) {
+              host = `seller.${domain}`;
+              lotmiHostSet = true;
+            }
           }
         }
         const cookie = [...jar.values()].join("; ");
@@ -6065,7 +6115,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!tab) {
           const hint = lastError.includes("403")
             ? "当前打开的 seller 标签页都是别的店铺（接口按公司校验，403）。请在浏览器打开该店铺的卖家后台再试"
-            : (lastError || "没有可用的 seller.ozon.ru 标签页，请先登录卖家后台");
+            : (lastError || "没有可用的卖家后台标签页，请先登录卖家后台");
           return sendResponse({ ok: false, error: hint, total: wanted.size, scanned: 0, pages: [] });
         }
 
@@ -6103,7 +6153,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const postings = (Array.isArray(msg.postings) ? msg.postings : []).map(String).filter(Boolean).slice(0, 120);
         if (!postings.length) return sendResponse({ ok: false, error: "没有传订单号" });
         const tab = await ensureSellerTab();
-        if (!tab) return sendResponse({ ok: false, error: "没有可用的 seller.ozon.ru 标签页，请先在浏览器登录卖家后台" });
+        if (!tab) return sendResponse({ ok: false, error: "没有可用的卖家后台标签页，请先在浏览器登录卖家后台" });
         const rows = {}, missing = [];
         await notifyErpProgress({ phase: "whd", done: 0, total: postings.length });
         for (let i = 0; i < postings.length; i += 1) {
@@ -6148,22 +6198,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         //   只查 seller.ozon.ru 会漏掉已登录的标签页 → 新建标签被重定向 → 注入报
         //   「Cannot access contents of the page, Extension manifest must request permission…」
         let tabs = [];
-        for (const pattern of ["*://seller.ozon.ru/*", "*://*.ozonru.cn/*"]) {
+        for (const pattern of SELLER_TAB_PATTERNS) {
           const found = await chrome.tabs.query({ url: pattern });
           if (found && found.length) { tabs = found; break; }
         }
         let tab = tabs && tabs[0];
         if (!tab) {
-          tab = await chrome.tabs.create({ url: "https://seller.ozon.ru/app/postings/crossborder/fbs", active: true });
+          tab = await chrome.tabs.create({ url: `https://${SELLER_PRIMARY_HOST}/app/postings/crossborder/fbs`, active: true });
           await new Promise((r) => setTimeout(r, 6000));
         }
-        // 注入前确认目标页确实是卖家后台：域名不在 ozon.ru / ozonru.cn 下（错误页、重定向页、别的站）
+        // 注入前确认目标页确实是卖家后台：域名不在已知卖家后台域名下（错误页、重定向页、别的站）
         //   就先导航回去再注入，别白跑一轮 executeScript 抛权限错。
-        const SELLER_HOST_RE = /(^|\.)(ozon\.ru|ozonru\.cn)$/i;
         try {
           const cur = new URL(String(tab.url || ""));
           if (!SELLER_HOST_RE.test(cur.hostname)) {
-            await chrome.tabs.update(tab.id, { url: "https://seller.ozon.ru/app/postings/crossborder/fbs" });
+            await chrome.tabs.update(tab.id, { url: `https://${SELLER_PRIMARY_HOST}/app/postings/crossborder/fbs` });
             await new Promise((r) => setTimeout(r, 6000));
             tab = await chrome.tabs.get(tab.id);
           }
@@ -6253,19 +6302,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const aliases = statusAliases.length ? statusAliases : ["awaiting_packaging", "awaiting_deliver"];
         if (!postingNumbers.length) return sendResponse({ ok: false, error: "没有传订单号" });
         // company_id：优先用调用方传的，否则从卖家后台 cookie 里读（插件有 cookies 权限）
-        let companyId = String(msg.companyId || "").trim();
-        if (!companyId) {
-          try {
-            const c = await chrome.cookies.get({ url: "https://seller.ozon.ru", name: "sc_company_id" });
-            companyId = String((c && c.value) || "").trim();
-          } catch (_e) { /* 读不到就让页面自己想办法 */ }
+         let companyId = String(msg.companyId || "").trim();
+         if (!companyId) {
+           for (const h of SELLER_HOSTS) {
+             try {
+               const c = await chrome.cookies.get({ url: `https://${h}`, name: "sc_company_id" });
+               const v = String((c && c.value) || "").trim();
+               if (v) { companyId = v; break; }
+             } catch (_e) { /* 读不到就试下一个域名 */ }
+           }
+         }
+        if (!companyId) return sendResponse({ ok: false, error: "读不到 company_id：请先在浏览器登录卖家后台（seller.ozon.ru / seller.lotmi.cn / seller.lotmi-market.com）" });
+        // 找/开一个卖家后台标签页（遍历所有已知域名）
+        let tabs = [];
+        for (const pattern of SELLER_TAB_PATTERNS) {
+          const found = await chrome.tabs.query({ url: pattern });
+          if (found && found.length) { tabs = found; break; }
         }
-        if (!companyId) return sendResponse({ ok: false, error: "读不到 company_id：请先在浏览器登录 seller.ozon.ru" });
-        // 找/开一个 seller.ozon.ru 标签
-        let tabs = await chrome.tabs.query({ url: "*://seller.ozon.ru/*" });
         let tab = tabs && tabs[0];
         if (!tab) {
-          tab = await chrome.tabs.create({ url: "https://seller.ozon.ru/app/postings/crossborder/fbs", active: true });
+          tab = await chrome.tabs.create({ url: `https://${SELLER_PRIMARY_HOST}/app/postings/crossborder/fbs`, active: true });
           await new Promise((r) => setTimeout(r, 6000));
         }
         const [res] = await chrome.scripting.executeScript({
@@ -6357,7 +6413,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           args: [postingNumbers, companyId, aliases],
         });
         const r = res && res.result;
-        if (!r) return sendResponse({ ok: false, error: "页面无返回（seller.ozon.ru 可能未登录）" });
+        if (!r) return sendResponse({ ok: false, error: "页面无返回（卖家后台可能未登录）" });
         sendResponse(r);
       } catch (e) {
         sendResponse({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
@@ -6378,7 +6434,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const diag = { version: VERSION, timestamp: new Date().toISOString() };
       try {
-        const cookies = await chrome.cookies.getAll({ url: "https://seller.ozon.ru" });
+        let cookies = [];
+        for (const h of SELLER_HOSTS) {
+          try {
+            const list = await chrome.cookies.getAll({ url: `https://${h}` });
+            if (list && list.length) { cookies = list; break; }
+          } catch (_e) { /* 试下一个域名 */ }
+        }
         diag.sellerCookies = cookies.length;
         diag.sessionCookies = cookies.filter((c) =>
           c.name.includes("access-token") || c.name.includes("session") ||
@@ -6567,9 +6629,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.action === "checkStatus") {
     (async () => {
-      // 简化: 只看 seller.ozon.ru cookie
+      // 遍历所有已知卖家后台域名，任一有会话 cookie 即视为已登录
       try {
-        const cookies = await chrome.cookies.getAll({ url: "https://seller.ozon.ru" });
+        let cookies = [];
+        for (const h of SELLER_HOSTS) {
+          const list = await chrome.cookies.getAll({ url: `https://${h}` });
+          if (list && list.length) { cookies = list; break; }
+        }
         const sessionCookies = cookies.filter((c) =>
           c.name.includes("access-token") || c.name.includes("session") ||
           c.name.includes("auth") || c.name.includes("token")

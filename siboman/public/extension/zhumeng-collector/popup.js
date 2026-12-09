@@ -16,7 +16,7 @@ async function checkStatus() {
       statusEl.textContent = "✅ Ozon 登录态: 有效" + (resp.session_valid ? " (Session)" : " (标签页)");
     } else if (resp.ok) {
       statusEl.className = "status status-err";
-      statusEl.textContent = "❌ Ozon 登录态: 无效, 请先登录 seller.ozon.ru";
+      statusEl.textContent = "❌ Ozon 登录态: 无效, 请先登录卖家后台";
     } else {
       statusEl.className = "status status-err";
       statusEl.textContent = "❌ " + (resp.error || "检测失败");
