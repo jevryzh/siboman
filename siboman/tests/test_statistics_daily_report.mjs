@@ -105,7 +105,9 @@ test('only CPC shares the full order-day cohort, cancelled included, WHD exclude
   const orders = [order('3'), order('1'), order('2', 'cancelled'), order('4', 'cancelled', 'fbo')];
   const a = report([row('1'), row('2', '正常销售订单', 'cancelled'), row('4', 'WHD订单', 'cancelled')], orders);
   assert.equal(a.rows[0].allocated_ad_rub, 0.01); assert.equal(a.rows[1].allocated_ad_rub, 0);
-  assert.equal(a.rows[0].advertising_rub, null); assert.equal(a.summary.missing_order_advertising, 2);
+  assert.equal(a.rows[0].advertising_rub, null);
+  // 待核对按「订单」判定：41 已分到这些订单，就不再算广告未加入（旧口径按报表行数会得到 2）
+  assert.equal(a.summary.missing_order_advertising, 0);
   assert.equal(a.rows[2].allocated_ad_rub, 0); assert.equal(a.rows[0].allocation_order_count, 3);
   const b = report([row('3')], orders);
   assert.equal(b.rows[0].allocated_ad_rub, 0);

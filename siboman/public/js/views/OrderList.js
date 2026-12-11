@@ -680,6 +680,26 @@ window.OrderListView = {
     };
     const cronRunLabel = (index) => ['上一次', '上上次'][index] || '更早';
     const cronIsRunning = (job) => (job?.runs || []).some((run) => run.status === 'running');
+    // 2026-12-11 月度巡检不是每天都跑（10/20/30 号），光看「暂无执行记录」会让人以为它没生效，
+    // 这里直接算出下一次执行的日期并标出来；只对按月执行的任务生效。
+    const cronIsMonthly = (job) => /每月/.test(job?.schedule || '');
+    const cronNextRun = (job) => {
+      if (!cronIsMonthly(job)) return '';
+      const now = new Date();
+      const Y = now.getFullYear(), M = now.getMonth(), D = now.getDate();
+      const at0310 = (y, m, d) => new Date(y, m, d, 3, 10, 0);
+      const candidates = [];
+      for (let i = 0; i < 4; i += 1) {
+        const y = Y, m = M + i;
+        const lastDay = new Date(y, m + 1, 0).getDate();
+        for (const day of [10, 20, Math.min(30, lastDay)]) candidates.push(at0310(y, m, day));
+      }
+      const next = candidates.find((t) => t.getTime() > now.getTime());
+      if (!next) return '';
+      const pad = (n) => String(n).padStart(2, '0');
+      const diff = Math.ceil((next.getTime() - now.getTime()) / 86400000);
+      return `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())} 03:10（${diff} 天后）`;
+    };
 
     // ===== 导入采购：模板生成 / 导入 / 导入历史（2026-11-10）=====
     //   采购金额 + 贴单费 → app_statistics_costs（与月结统计同表同口径）
@@ -2277,6 +2297,7 @@ window.OrderListView = {
               <el-tag size="small" :type="job.type === 'frontend' ? 'info' : 'primary'" effect="plain">{{ job.type === 'frontend' ? '前端' : '后台' }}</el-tag>
               <el-tag v-if="cronIsRunning(job)" size="small" type="warning" effect="dark">运行中</el-tag>
               <span class="cron-job-schedule">{{ job.schedule }}</span>
+              <span v-if="cronNextRun(job)" class="cron-job-next">下次 {{ cronNextRun(job) }}</span>
             </div>
             <div class="cron-row"><span class="cron-label">抓什么</span><div class="cron-text">{{ job.scope }}</div></div>
             <div class="cron-row"><span class="cron-label">条件</span><div class="cron-text">{{ job.condition }}</div></div>

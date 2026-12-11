@@ -1,5 +1,29 @@
 import { buildSettlementReport, datesBetween, fail, moneyCents, monthBounds, parentOf, rounded } from './ozon-settlement.js';
 
+// ═══════════════════════════════════════════════════════════════════════
+//  Ozon 广告费口径总纲（业务方 2026-12-11 确认，改任何相关逻辑前先读这里）
+//
+//  Ozon 结算里的广告只有两个科目：
+//    54 = 按订单付费（Продвижение с оплатой за заказ）
+//         · 一天一个总数，无法拆到单笔订单 → 只用于跟「逐日逐单导入表」核对，不分摊
+//         · 核对等式：当天导入表 CPO+CPC 合计 == 当天结算明细 54 合计
+//           （2026-10 逐日验证 31 天全部相等；差额只可能来自结算顺延）
+//         · 实现见 statistics-analysis.js 的 importOrderAdReport()
+//    41 = 按点击付费（Оплата за клик）
+//         · 活动级扣费，没有订单归属 → 平分给「当天下单」的全部非 WHD 订单
+//         · 当天 Ozon 没有 41 就不分；延后出账的，分给「出账那几天」的订单
+//         · 实现见 statistics-analysis.js 的 rebuildClickAllocations()
+//
+//  两条铁律：
+//    1. 41 的分母是「当天下单的全部订单」，含在途、取消、已签收。任何「必须有结算流水
+//       才算」的过滤都是错的（旧实现叫 visible，已删除，别再恢复）。
+//    2. 广告待核对按「订单」判定，不按报表行判定（一个订单在结算明细里会拆成多行）。
+//       判定规则见 summarize() 里的注释。
+//
+//  订单归日一律用莫斯科业务日 businessDate()，不要用 in_process_at 的 UTC 日期，
+//  两者差 3 小时，会导致每天有几单落到相邻日期。
+// ═══════════════════════════════════════════════════════════════════════
+
 export const DEFAULT_AD_TIMEZONE = 'Europe/Moscow';
 export const REPORT_FIELDS = [
   { key: 'posting_number', label: '订单号', type: 'text' },
@@ -144,14 +168,14 @@ export function dailySettlementReport(base, { month, orders = [], accruals = [],
   const whd = new Set(orders.filter((o) => o.schema === 'fbo').map((o) => o.posting_number));
   for (const entry of accruals) if (entry.posting?.delivery_schema === 'Whd') whd.add(entry.unit_number);
   const cohorts = new Map(), checked = new Set(orderDays.filter((d) => d.business_timezone === timezone).map((d) => String(d.ordered_date).slice(0, 10)));
-  // 分母取「本月报表里出现过的订单」：没有应计流水的订单在报表里没有行，分到它身上也显示不出来
-  const visible = new Set(base.rows.map((row) => row.posting_number));
+  // 41 当月均分的分母。口径必须与 statistics-analysis.js 的 rebuildClickAllocations() 完全一致，
+  // 否则「报表现算」和「库里落库」两套结果会打架，天天冒出假的待核对：
+  //   · 分母 = 当天下单的全部订单（在途 / 取消 / 已签收都算），按莫斯科业务日归日；
+  //   · 只排除 WHD / fbo；
+  //   · ⚠ 千万不要在这里加「必须有结算流水」的过滤（旧版叫 visible）。
+  //     加了会把在途和取消订单挤出分母，单均成本偏高，且与库里落库结果对不上。
   for (const order of metadata.values()) {
-    // 月度口径下点击广告按「当天全部订单」平分：取消、在途、签收都算在分母里，
-    // 因为这些订单共同消耗了当天的点击流量，漏掉任何一类都会让单均成本偏低。
-    // WHD（海外仓）订单不参与平分，与日报口径保持一致。
     if (whd.has(order.posting_number)) continue;
-    if (byAccrualMonth && !visible.has(order.posting_number)) continue;
     const date = businessDate(orderTimestamp(order), timezone);
     if (!date || (byAccrualMonth && !withinMonth(date))) continue;
     if (!cohorts.has(date)) cohorts.set(date, []);
@@ -270,7 +294,46 @@ export function dailySettlementReport(base, { month, orders = [], accruals = [],
   const summarize = (items, key = 'total', label = base.summary.month) => {
     const known = items.filter((row) => row.profit_cny != null), missingAds = items.filter((row) => row.allocated_ad_rub == null).length;
     const orderAds = total(items, 'advertising_rub'), clickAds = completeTotal(items, 'allocated_ad_rub');
-    const unverifiedOrderAds = items.filter((row) => row.advertising_rub == null).length;
+    // ─────────────── 广告待核对（missing_order_advertising）───────────────
+    // 【业务规则 · 改代码前必读】
+    //
+    //   先看清一个陷阱：items 是「结算明细行」，一个订单在结算明细里会被拆成多行
+    //   （销售额 / 佣金 / 物流 / 广告 …），实测大量订单是 5 行。
+    //   广告费是订单级的，只落在其中一行。用「行」去判定待核对，
+    //   同一个订单会被重复计 4 次，而且「本来就没投广告」的订单也会被算成异常。
+    //   ⚠ 历史上这里写的是 items.filter(row => row.advertising_rub == null)，
+    //     2026-11 因此虚报 3,313 单，实际为 0。不要再改回按行判断。
+    //
+    //   正确做法：按「订单」去重判定，规则如下（用户 2026-12-11 定）：
+    //     ① 41 已经分到这个订单           → 广告已加入，不算待核对
+    //     ② 41 没分到，看它的结算日：
+    //         逐日统计表覆盖了结算日       → 那天数据已拉全，广告已加入，不算
+    //         有一天没覆盖                 → 待核对（广告未加入）
+    //     ③ WHD 海外仓不参与投放分摊      → 不计入待核对
+    //     ④ 本月没有结算流水              → 本来就不在报表里，不计入
+    //
+    //   注意：41 没分到 ≠ 有问题。Ozon 当天没有 41 时那一整天都不分（见 rebuildClickAllocations
+    //   的规则第 2 条），这类订单要靠 ② 用「结算日是否已被逐日统计表覆盖」来放行。
+    const adSettledDays = new Map();   // 订单 → 结算日集合
+    if (byAccrualMonth) for (const entry of accruals) {
+      if ((entry.source || 'ozon') === 'ad_report') continue;
+      const posting = entry.unit_number;
+      const day = String(entry.date || '').slice(0, 10);
+      if (!posting || !day || !withinMonth(day)) continue;
+      if (!adSettledDays.has(posting)) adSettledDays.set(posting, new Set());
+      adSettledDays.get(posting).add(day);
+    }
+    const unverified = new Set();
+    if (byAccrualMonth) for (const posting of new Set(items.map((row) => row.posting_number))) {
+      if (whd.has(posting)) continue;                        // 海外仓不参与投放分摊
+      if (shares.has(posting)) continue;                     // 41 已分到这个订单
+      const settled = adSettledDays.get(posting);
+      if (!settled) continue;                                // 本月没有结算流水，本就不在报表里
+      // 结算日全部被逐日统计表覆盖 → 广告已加入；只要有一天没覆盖，就是广告还没进来
+      if ([...settled].every((day) => checked.has(day))) continue;
+      unverified.add(posting);
+    }
+    const unverifiedOrderAds = unverified.size;
     const rubReceipts = items.filter((row) => row.receipt_rub != null), cnyReceipts = items.filter((row) => row.receipt_cny != null);
     return { ...base.summary, id: `${base.summary.month}:${key}`, group: key, label, is_group: key !== 'total', orders: items.length,
       normal_orders: items.filter((r) => r.order_type !== 'WHD订单').length, whd_orders: items.filter((r) => r.order_type === 'WHD订单').length,

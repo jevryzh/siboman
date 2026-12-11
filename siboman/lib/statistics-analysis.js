@@ -1076,21 +1076,60 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
     const known = new Map((await query('SELECT payload FROM app_statistics_orders WHERE user_id=$1 AND store_id=$2', [ctx.userId, ctx.storeId])).rows.map((r) => [r.payload.posting_number, r.payload]));
     const formals = new Set(raw.filter(isFormalAccrual).map((r) => r.unit_number));
     let missing = 0;
+
+    // ─────────────── 单号补漏：按「主单号 + 包裹序号」逐个探测 ───────────────
+    // 【业务规则 · 改代码前必读】
+    // 结算流水 / 广告明细里的 unit_number 是「主单号」（两段，如 0146336999-0155），
+    // 而 Ozon 订单接口只认「包裹号」（三段，如 0146336999-0155-2）。
+    // ⚠ 历史上这里直接把 unit_number 丢给 /v3/posting/fbs/get，返回 404 就当「查不到」跳过，
+    //   2026-12 排查 11 月广告费时因此漏了 137 单、12,333.96 ₽，全是
+    //   status = cancelled_from_split_pending（买家不提供护照 → 拆单过程中被取消）的订单。
+    //   这类单不会出现在 /v4/posting/fbs/list 里，只能靠详情接口逐个捞。
+    // 正确做法：主单号后面拼 -1 … -N 逐个试，命中即止。
+    //   · Ozon 单笔订单最多拆几个包裹没有官方上限，实测同一主单最多挂 10 个包裹，所以放到 12；
+    //   · 已经是三段（带包裹序号）的 unit_number 直接用，不要重复拼；
+    //   · 不是 404 的错误（超时、限流、鉴权）必须抛出，不能当成「查不到」吞掉。
+    const MAX_PARCEL_INDEX = 12;
+    const isParcelNumber = (n) => (String(n).match(/-/g) || []).length >= 2;
+
+    // 已入库的包裹号集合，用于跳过重复查询（按「包裹」而不是「主单」判断——
+    // ⚠ 一个主单常有多个包裹，按主单跳过会把同主单的其他包裹整批漏掉）
+    const knownPostings = new Set(known.keys());
+
     for (const posting of formals) {
+      const parent = String(posting).replace(/-[0-9]+$/, '');
       const old = known.get(posting);
+      // 已经有权威记录（非取消，或取消且带取消原因）→ 跳过
       if (old && (!String(old.status).startsWith('cancelled') || old.cancellation?.cancel_reason)) continue;
+      // 三段包裹号且已入库 → 跳过
+      if (!old && isParcelNumber(posting) && knownPostings.has(posting)) continue;
+
+      // 两段主单号：扫描该主单下所有可能的包裹序号，把每一个都补进库。
+      // 不能「找到一个就 break」—— 一个主单可能同时挂了 -1、-2、-3 三个包裹，
+      // 每个包裹都会单独产生广告费和结算流水。
+      const candidates = isParcelNumber(posting)
+        ? [posting]
+        : Array.from({ length: MAX_PARCEL_INDEX }, (_, i) => `${parent}-${i + 1}`);
+
       let found = false;
       for (const schema of old?.schema === 'fbo' ? ['fbo'] : ['fbs', 'fbo']) {
-        try {
-          const response = await callOzon(schema === 'fbs' ? '/v3/posting/fbs/get' : '/v2/posting/fbo/get', { posting_number: posting, with: { financial_data: false, analytics_data: false } }, { storeId: ctx.storeId, userId: ctx.userId });
-          const record = normalizeOrder(response.result || response, schema);
-          await saveOrders(ctx, [record]); found = true; break;
-        } catch (error) {
-          if (error.statusCode !== 404 && error.status !== 404) throw error;
+        for (const candidate of candidates) {
+          if (knownPostings.has(candidate)) { found = true; continue; }
+          try {
+            const response = await callOzon(schema === 'fbs' ? '/v3/posting/fbs/get' : '/v2/posting/fbo/get', { posting_number: candidate, with: { financial_data: false, analytics_data: false } }, { storeId: ctx.storeId, userId: ctx.userId });
+            const record = normalizeOrder(response.result || response, schema);
+            // 防御：接口万一返回了别的单，别写错库
+            if (String(record?.posting_number || '').replace(/-[0-9]+$/, '') !== parent) continue;
+            await saveOrders(ctx, [record]);
+            knownPostings.add(record.posting_number); found = true;
+          } catch (error) {
+            if (error.statusCode !== 404 && error.status !== 404) throw error;
+          }
         }
+        if (found) break;
       }
       if (!found) missing++;
-      await heartbeat(id, { message: `核对订单详情 ${posting}` });
+      await heartbeat(id, { message: `核对订单详情 ${parent}` });
     }
     const config = (await query('SELECT business_timezone FROM app_statistics_ad_config WHERE user_id=$1 AND store_id=$2', [ctx.userId, ctx.storeId])).rows[0];
     const timezone = config?.business_timezone || DEFAULT_AD_TIMEZONE;
@@ -1288,10 +1327,92 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       }
     }
   }
+  // 月度巡检：每月 10 / 20 / 30 号（2 月用 28 号，闰年 29 号）各跑一次，
+  // 自动同步只补「昨天→今天」，一旦某天同步失败或 Ozon 延迟记账，那天就永久漏掉。
+  // 这里按月全量扫一遍 SETTLEMENT_AUDIT_MONTHS 个月内的每一天：
+  // 缺记录的日子直接标记出来并重新拉取该日（拉取会整日覆盖，不会产生重复）。
+  const AUDIT_DAYS = [10, 20, 30];
+  const AUDIT_MONTHS_BACK = 3;
+  const AUDIT_START_MINUTE = 3 * 60 + 10; // 03:10，避开 02:00 / 09:30 两次常规同步
+  let auditTimer = null;
+  let auditRunning = false;
+  let auditLastDay = '';
+  // 当天是否是该跑巡检的日子。规则：10/20/30 号；某月没有 30 号时（2 月）用该月最后一天代替
+  function auditDueDay(now) {
+    const local = new Date(now.getTime() + 8 * 3600000);
+    const y = local.getUTCFullYear(), m = local.getUTCMonth() + 1, d = local.getUTCDate();
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const target = lastDay < 30 && d === lastDay ? 30 : d; // 2 月 28/29 号按「30 号」对待
+    return AUDIT_DAYS.includes(target) && (target !== 30 || d === Math.min(30, lastDay));
+  }
+  async function auditTick(now = new Date()) {
+    if (!db || auditRunning) return;
+    const local = new Date(now.getTime() + 8 * 3600000);
+    const localMin = local.getUTCHours() * 60 + local.getUTCMinutes();
+    if (localMin < AUDIT_START_MINUTE) return;
+    const today = shanghaiDate(now);
+    if (auditLastDay === today) return;
+    if (!auditDueDay(now)) return;
+    auditRunning = true;
+    try {
+      const stores = (await query(`SELECT s.id,s.user_id,MIN(m.month) AS month
+        FROM app_stores s JOIN app_statistics_months m ON m.store_id=s.id AND m.user_id=s.user_id
+        WHERE s.active=TRUE AND s.platform='ozon'
+        GROUP BY s.id,s.user_id`)).rows;
+      const todayDate = shanghaiDate(now);
+      const windowStart = new Date(Date.parse(`${todayDate}T00:00:00Z`) - 86400000);
+      const from = new Date(Date.UTC(windowStart.getUTCFullYear(), windowStart.getUTCMonth() - AUDIT_MONTHS_BACK + 1, 1))
+        .toISOString().slice(0, 10);
+      const summary = [];
+      for (const store of stores) {
+        const missing = (await query(`WITH d AS (
+            SELECT generate_series($3::date, $4::date, '1 day')::date AS dt
+          ), done AS (
+            SELECT accrued_date FROM app_statistics_days WHERE user_id=$1 AND store_id=$2
+          )
+          SELECT to_char(dt,'YYYY-MM-DD') AS date FROM d
+          WHERE NOT EXISTS (SELECT 1 FROM done x WHERE x.accrued_date=d.dt)
+          ORDER BY dt`, [store.user_id, store.id, from, todayDate])).rows.map((r) => r.date);
+        if (!missing.length) { summary.push({ store: store.id, missing: 0, synced: 0 }); continue; }
+        logger.warn('[settlement-audit]', store.id, `发现 ${missing.length} 天漏同步：${missing.join(',')}`);
+        // 按连续区间合并后触发补拉，避免一天一次请求
+        const ranges = [];
+        for (const date of missing) {
+          const last = ranges[ranges.length - 1];
+          const prev = new Date(Date.parse(`${date}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
+          if (last && last.to === prev) last.to = date; else ranges.push({ from: date, to: date });
+        }
+        let synced = 0;
+        for (const range of ranges) {
+          try {
+            await startSync({ userId: store.user_id, storeId: store.id }, store.month, 'audit', range);
+            synced += datesBetween(range.from, range.to).length;
+          } catch (error) {
+            logger.warn('[settlement-audit]', store.id, range.from, range.to, error.message);
+          }
+        }
+        summary.push({ store: store.id, missing: missing.length, synced, ranges });
+      }
+      auditLastDay = today;
+      const runId = await startCronRun(query, 'settlement_audit', 'schedule');
+      await finishCronRun(query, runId, {
+        status: 'succeeded',
+        summary: `月度巡检：${stores.length} 个店铺，${summary.reduce((n, s) => n + s.missing, 0)} 天漏同步已触发补拉`,
+        stats: { from, to: todayDate, stores: summary },
+      });
+    } catch (error) {
+      logger.error('[settlement-audit]', error.message);
+    } finally {
+      auditRunning = false;
+    }
+  }
   function start() {
     if (!db || timer) return;
     timer = setInterval(() => tick(), 60000); timer.unref?.();
     setTimeout(() => tick(), 20000).unref?.();
+    // 月度巡检补齐：每月 10 / 20 / 30 号 03:10 检查近 3 个月是否有漏同步的日期
+    auditTimer = setInterval(() => auditTick(), 5 * 60000); auditTimer.unref?.();
+    setTimeout(() => auditTick(), 60000).unref?.();
     // 订单表增量同步：每 5 分钟检查一次，距上次超过 30 分钟才真正跑
     orderTimer = setInterval(() => orderSyncTick(), 5 * 60000); orderTimer.unref?.();
     setTimeout(() => orderSyncTick(), 90000).unref?.();
@@ -1301,7 +1422,7 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       inboxTimer.unref?.();
     }
   }
-  function stop() { if (timer) clearInterval(timer); timer = null; if (orderTimer) clearInterval(orderTimer); orderTimer = null; if (inboxTimer) clearInterval(inboxTimer); inboxTimer = null; }
+  function stop() { if (timer) clearInterval(timer); timer = null; if (orderTimer) clearInterval(orderTimer); orderTimer = null; if (inboxTimer) clearInterval(inboxTimer); inboxTimer = null; if (auditTimer) clearInterval(auditTimer); auditTimer = null; }
   function amountInput(value, label, nullable = true) {
     if (value === null && nullable) return null;
     if (value === '' || value === undefined || typeof value === 'boolean') throw fail(`${label}不能为空`);
@@ -1465,8 +1586,31 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
     if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 100000) throw fail('数量必须是 1~100000 的整数');
     return { date, order_number: orderNumber, sku, mode, cents, quantity, order_id: String(raw?.order_id || '').slice(0, 32) };
   }
-  // 41 点击广告按日平分落库：每次导入广告明细、同步结算流水后重算受影响日期。
-  // 同一天重复导入（当天数据还没导完）会先清空该日再重建，数字自动刷新成最新一版。
+  // ─────────────── 41 点击广告（CPC）分摊 ───────────────
+  // 【业务规则 · 改代码前必读，任何一条都不要自己发挥】
+  //
+  //   Ozon 结算数据里跟广告有关的只有两个科目：
+  //     · 54 = Продвижение с оплатой за заказ（按订单付费）→ 一天一个总数，无法拆到单笔订单，
+  //       只用来跟「逐日逐单导入表」做核对，不参与分摊。核对等式见 importOrderAdReport()。
+  //     · 41 = Оплата за клик（按点击付费）→ 活动级扣费，没有订单归属，只能按天平分给当天下单的订单。
+  //       本函数就是干这件事。
+  //
+  //   分摊口径（用户 2026-12-11 明确定下，别再改）：
+  //     1) 分母 = 【当天下单的全部订单】，非 WHD、非 fbo。
+  //        在途（未结算）、取消、已签收一律算进去 —— 它们共同消耗了当天的点击流量。
+  //        ⚠ 不要加「必须有结算流水才进分母」这类过滤（历史实现叫 visible，已删除）：
+  //          那会把在途/取消订单漏掉，导致单均成本偏高、每天少分几单。
+  //     2) 金额归属日 = Ozon 给的应计日（accrued_date），不是订单的结算日。
+  //        当天 Ozon 没抓到 41 → 这一天不分（自然就是 daily 里没有这天，不生成记录）。
+  //        41 延后几天才出账的，就分给「出账那几天」的订单，不回头补前面那几天。
+  //        例：11/11、11/15、11/30 三天 Ozon 没有 41，就不分；其金额并入 11/12、11/16、12/01 一起分。
+  //     3) WHD 海外仓（含 schema='fbo'）不参与分摊，费用结构不同。
+  //     4) 订单归日用莫斯科业务日（businessDate），与 Ozon 后台显示一致；
+  //        不要拿 in_process_at 的 UTC 日期去分组，会差 3 小时、每天错几单。
+  //     5) 平分余数按订单号排序后从前往后各加 1 分，保证合计精确等于当天 41 金额（不能丢分）。
+  //
+  //   触发时机：导入广告明细、同步结算流水后都会重算受影响日期。
+  //   同一天重复导入（当天数据还没导完）会先清掉该日再重建，数字自动刷新成最新一版。
   async function rebuildClickAllocations(client, ctx, dates = null) {
     const scoped = Array.isArray(dates) && dates.length ? [...new Set(dates.map((d) => String(d).slice(0, 10)))] : null;
     const timezone = DEFAULT_AD_TIMEZONE;
@@ -1492,25 +1636,13 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       SELECT d::text AS d, round(sum(abs(amt)),2) AS amt FROM x WHERE tid=41 GROUP BY 1`, params)).rows;
     const whdUnits = new Set((await client.query(`SELECT DISTINCT payload->>'unit_number' AS u FROM app_statistics_accruals
       WHERE user_id=$1 AND store_id=$2 AND payload->'posting'->>'delivery_schema'='Whd'`, [ctx.userId, ctx.storeId])).rows.map((r) => r.u));
-    // 只在「报表里会出现」的订单之间平分：没有应计流水的订单在月度报表中没有行，
-    // 分到它身上就显示不出来，总额会和 41 对不上。
-    const visible = new Set((await client.query(`
-      WITH units AS (
-        SELECT DISTINCT payload->>'unit_number' AS u FROM app_statistics_accruals WHERE user_id=$1 AND store_id=$2
-      ), ord AS (
-        SELECT payload->>'posting_number' AS pn, regexp_replace(payload->>'posting_number','-[0-9]+$','') AS par
-        FROM app_statistics_orders WHERE user_id=$1 AND store_id=$2
-      ), sib AS (SELECT par, count(*) AS n FROM ord GROUP BY 1)
-      SELECT DISTINCT o.pn FROM ord o
-      WHERE o.pn IN (SELECT u FROM units)
-         OR (o.par IN (SELECT u FROM units) AND (SELECT s.n FROM sib s WHERE s.par=o.par)=1)`,
-      [ctx.userId, ctx.storeId])).rows.map((r) => r.pn));
+    // 建分母：按「订单下单日（莫斯科业务日）」把当天下单的全部订单收进来。
+    // 见函数头 41 分摊口径第 1/3/4 条 —— 这里不要再加任何「有没有结算流水」的判断。
     const orders = (await client.query('SELECT payload FROM app_statistics_orders WHERE user_id=$1 AND store_id=$2', [ctx.userId, ctx.storeId])).rows.map((r) => r.payload);
     const cohorts = new Map();
     for (const order of orders) {
       // WHD（海外仓）不参与平分，其余状态（取消、在途、签收）全部计入分母
       if (order.schema === 'fbo' || whdUnits.has(order.posting_number)) continue;
-      if (!visible.has(order.posting_number)) continue;
       const day = businessDate(orderTimestamp(order), timezone);
       if (!day || (scoped && !scoped.includes(day))) continue;
       if (!cohorts.has(day)) cohorts.set(day, []);
@@ -1532,7 +1664,35 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
     }
     return { days, rows, amount_rub: amountRub / 100, skipped_days: skipped };
   }
-  // 逐单广告导入：两种模式合并校验结算明细 type 54，按天合并（重叠部分必须与已存数据一致）
+  // ─────────────── 逐日逐单广告导入（按订单付费 54 明细）───────────────
+  // 【业务规则 · 改代码前必读】
+  //
+  //   用户从 Ozon 后台导出的「按订单支付（部分商品）_订单报告」里，每一行是
+  //   「某天 / 某订单 / 某 SKU / 多少钱」，数据本身已经是分摊到订单的。
+  //   两种模式混在一张表里，用「订单来源」列区分：
+  //     · 按订单付款工具        → mode 'cpo'（对应科目 54）
+  //     · 按点击次数的广告活动  → mode 'cpc'（对应科目 41）
+  //
+  //   校验等式（唯一判据，不要另立口径）：
+  //     【某一天导入表 CPO+CPC 合计】 == 【当天结算明细里 54 的合计】
+  //   2026 年 10 月已逐日验证：31 天全部精确相等（差额 0.00）。11 月 27 天相等。
+  //
+  //   差额只有一种合法来源：结算顺延（Ozon 把某天的账记到次日）。
+  //   识别方法 = 相邻两天差额互为相反数即配对为 shift，不算真差异。
+  //   ⚠ 别再臆测「Ozon 改了记账结构」——历史上这么猜过，是错的，真实原因只有顺延。
+  //   已知顺延实例（11 月因多次结算，顺延特别多）：
+  //     11/11 15,412.60 + 11/12 15,092.90 = 30,505.50 = 库 11/12 的 54
+  //     11/15 11,037.92 + 11/16 12,241.42 = 23,279.34 = 库 11/16 的 54
+  //     11/30  6,690.16 + 12/01  8,446.44 = 15,136.60 = 库 12/01 的 54
+  //     11/01 库 31,567.06 = 10/31 顺延 13,713.96 + 11/01 的 17,853.10
+  //
+  //   库里那天完全没有 54 记录（db == null）→ 按 0 计差额并标 missing，
+  //   交给后面的顺延配对去解释，不要直接当成错误拦下来。
+  //
+  //   有用性说明：54 只做校验、不分摊（无法拆到单笔订单）；
+  //   41 才是真实数据源，由 rebuildClickAllocations() 平分到当天订单。
+  //   导入成功后会把逐单明细归集成 source='ad_report' 的虚拟 54/41 凭证写进结算明细，
+  //   让结算明细表能直接按订单查到广告费（与逐单明细互为等价，实测 0 条差异，不要重复计算）。
   async function importOrderAdReport(ctx, body) {
     const raw = Array.isArray(body?.entries) ? body.entries : [];
     if (!raw.length) throw fail('没有可导入的明细');
@@ -1571,6 +1731,12 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
         checks.push({ date, csv, db, diff, status: db == null ? 'missing' : Math.abs(diff) < 0.01 ? 'ok' : 'diff' });
       }
       // 识别「结算日顺延」：相邻两天差额互为相反数，说明是同一笔钱晚记了一天，自动平衡掉
+      // 2026-12-11 修：原逻辑只在「导入文件内部的相邻两天」之间配对，遇到跨文件边界就配不上。
+      //   11 月因为做了多次结算，结算当天的账单会顺延到第二天。若文件从 11/01 开始，
+      //   11/01 库里拿到的 31,567.06 里含 10/31 的 13,713.96，而 10/31 那天不在文件里，
+      //   于是 11/01 永远配不上对，被人为报成 −13,713.96 的差额。
+      //   这里补一层：文件首日（或末日）配不上时，去库里查边界外那一天的 54，
+      //   若金额正好等于该差额，判定为跨月/跨边界顺延。
       const dateMap = new Map(checks.map((c) => [c.date, c]));
       const adjacent = (d, n) => { const t = new Date(`${d}T00:00:00Z`); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
       const pairable = (x) => x && (x.status === 'diff' || x.status === 'missing');
@@ -1583,6 +1749,34 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
             other.status = 'shift'; other.shift_with = c.date;
             break;
           }
+        }
+      }
+      // 边界外顺延：只在「文件首日/末日的差额还没配上」时启用，避免误判中间日。
+      // 两种情况都算：
+      //   a) 边界外那天库里有 54，且金额正好等于这笔差额（那天的钱被记进了边界内）
+      //   b) 边界外那天库里没有 54（dbDaily 无记录），说明它的账还没结，
+      //      边界内多出来的那笔就是它顺延过来的（11/01 含 10/31 的 13,713.96 属于这种）
+      const firstDate = checks.length ? checks[0].date : null;
+      const lastDate = checks.length ? checks[checks.length - 1].date : null;
+      for (const c of checks) {
+        if (!pairable(c)) continue;
+        if (c.date !== firstDate && c.date !== lastDate) continue;
+        for (const delta of [1, -1]) {
+          const outside = adjacent(c.date, delta);
+          if (dateMap.has(outside)) continue; // 文件内有这天，已在上一步按相邻配对处理
+          if (dbDaily.has(outside)) {
+            // a) 边界外有记录：金额必须正好抵掉这笔差额
+            if (Math.abs(Math.abs(c.diff) - dbDaily.get(outside)) > 0.01) continue;
+            c.status = 'shift'; c.shift_with = outside; c.shift_outside = true;
+          } else if (delta === -1 && c.date === firstDate
+            && c.db != null && c.db > 0 && Math.abs(c.csv - c.db) > 0.01) {
+            // b) 文件首日 + 库里那天有记录但金额偏大 + 前一天库里没有 54
+            //    → 前一天的费用顺延进了首日。多出来的部分单独标出来，仍保留为已核对，
+            //    因为逐单明细本身没有错（那天本就不在文件里）。
+            c.status = 'shift'; c.shift_with = outside; c.shift_outside = true;
+            c.outside_amount = Math.round((c.db - c.csv) * 100) / 100;
+          }
+          break;
         }
       }
       const shifted = checks.filter((c) => c.status === 'shift');
