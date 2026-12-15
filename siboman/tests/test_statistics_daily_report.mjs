@@ -20,7 +20,9 @@ test('batch posting filter matches complete numbers and combines with other filt
 import { createPerformanceClient, normalizePerformanceDaily, openCredential, sealCredential } from '../lib/ozon-performance.js';
 
 const tz = 'Europe/Moscow', day = '2026-09-30';
-const order = (id, status = 'delivered', schema = 'fbs') => ({ posting_number: id, status, schema, created_at: day+'T12:00:00Z', products: [{ sku: id, quantity: 2 }] });
+// settled_date = 订单的记账日（非取消单取首笔货款应计日，取消单取取消日）。
+// 月度口径下没有结算日的订单（在途单）不进报表，所以测试订单默认带上它。
+const order = (id, status = 'delivered', schema = 'fbs', settled = '2026-10-03') => ({ posting_number: id, status, schema, settled_date: settled, created_at: day+'T12:00:00Z', products: [{ sku: id, quantity: 2 }] });
 const row = (id, type = '正常销售订单', status = 'delivered') => ({ posting_number: id, order_type: type, raw_status: status, status, settled_date: '2026-10-03', ordered_at: day+'T12:00:00Z', income_rub: 1000, ozon_fees_rub: 100, purchase_cny: 5, label_cny: 1.5 });
 
 test('accrual months require attributed finance, keep advertising in its month and recognize costs once', () => {
@@ -68,7 +70,9 @@ test('accrual months require attributed finance, keep advertising in its month a
 
 test('fees before a sale do not book purchase costs, and a cancellation books them only on its first formal month', () => {
   const open = '123-0001-1', cancelled = '234-0002-1';
-  const orders = [order(open, 'delivering'), order(cancelled, 'cancelled')];
+  // open 是「还在途、没有结算日」的订单：它的费用不能在本月记采购成本
+  // cancelled 的结算日 = 取消日 2026-09-30（与被取消那天的费用同日）
+  const orders = [order(open, 'delivering', 'fbs', null), order(cancelled, 'cancelled', 'fbs', day)];
   const fee = (id, posting, date, type = 67) => ({ accrual_id: String(id), unit_number: posting, date,
     total_amount: { amount: '-15', currency: 'RUB' }, non_item_fee: { type_id: type } });
   const accruals = [fee(1, open, day), fee(2, cancelled, day, 1), fee(3, cancelled, '2026-10-01'),
@@ -78,10 +82,14 @@ test('fees before a sale do not book purchase costs, and a cancellation books th
     const row = monthlyAccrualReport({ ...options, month }).rows.find((r) => r.posting_number === posting);
     return [row.cost_month, row.cost_in_month, row.purchase_cny, row.label_cny];
   };
-  assert.deepEqual(costsFor('2026-09', open), [null, false, 0, 0]);
+  // 没有结算日期的订单不进报表，进「待结算」（口径见 lib/ozon-settlement.js 的 awaiting）
+  const openReport = monthlyAccrualReport({ ...options, month: '2026-09' });
+  assert.equal(openReport.rows.find((r) => r.posting_number === open), undefined);
+  assert.ok(openReport.awaiting.some((r) => r.posting_number === open));
+  // 按结算日期归属：取消单结算日 9/30，只出现在 9 月报表
+  // 成本月仍取「第一个正式费用月」= 10 月（9/30 那笔是 type 1 手续费，不算正式费用）
   assert.deepEqual(costsFor('2026-09', cancelled), ['2026-10', false, 0, 0]);
-  assert.deepEqual(costsFor('2026-10', cancelled), ['2026-10', true, 9, 2]);
-  assert.deepEqual(costsFor('2026-11', cancelled), ['2026-10', false, 0, 0]);
+  assert.equal(monthlyAccrualReport({ ...options, month: '2026-11' }).rows.find((r) => r.posting_number === cancelled), undefined);
 });
 const base = (rows) => ({ rows, ledger: [], summary: { month: '2026-10', coverage: { complete: true }, exchange_rate: 0.1 } });
 const options = { now: new Date('2026-11-04'), configured: true, orderDays: [{ ordered_date: day, business_timezone: tz }], adDays: [{ spend_date: day, business_timezone: tz, cpo_rub: 10, cpc_rub: 0.01 }] };

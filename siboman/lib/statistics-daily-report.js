@@ -109,16 +109,42 @@ export function matchOrderAdRows(entries, orders) {
     const k = key(entry.order_number, entry.sku);
     occurrences.set(k, (occurrences.get(k) || 0) + 1);
   }
+  // 包裹状态（用户 2026-12-15 定）：
+  //   ① 该主单该 SKU 只命中 **1 个包裹** → 广告费无条件记到这一个包裹上（不再要求「包裹数量 ≥ 导入数量」）
+  //   ② 命中多个包裹：只看还活着的（已签收/在途；取消的不算）；
+  //        若只剩 1 个 → 记给它；若还是多个 → 数量合计 == 导入数量 才按数量分摊
+  //   ③ 都不符合 → unmatched，归「主单级费用」
+  const statusOf = new Map(orders.map((order) => [order.posting_number, String(order.status || '')]));
+  const alive = (posting) => {
+    const s = statusOf.get(posting) || '';
+    return s !== 'cancelled' && !s.startsWith('cancelled') && s !== 'returned';
+  };
   for (const entry of entries) {
-    const k = key(entry.order_number, entry.sku), matches = [...(candidates.get(k) || [])];
-    const count = matches.reduce((n, [, qty]) => n + qty, 0);
-    if (matches.length === 1 && count >= entry.quantity) {
-      const [posting] = matches[0];
+    const k = key(entry.order_number, entry.sku), all = [...(candidates.get(k) || [])];
+    // ① 唯一包裹：不管数量够不够、不管签收还是取消，都归它
+    if (all.length === 1) {
+      const [posting] = all[0];
       add(posting, entry.cents, entry.mode, entry.date);
-    } else if (matches.length > 1 && occurrences.get(k) === 1 && count === entry.quantity && entry.cents % count === 0) {
+      continue;
+    }
+    // ② 多个包裹：先剔除取消的
+    const live = all.filter(([posting]) => alive(posting));
+    if (live.length === 1) {
+      const [posting] = live[0];
+      add(posting, entry.cents, entry.mode, entry.date);
+      continue;
+    }
+    const matches = live.length ? live : all;
+    const count = matches.reduce((n, [, qty]) => n + qty, 0);
+    if (matches.length > 1 && occurrences.get(k) === 1 && count === entry.quantity && entry.cents % count === 0) {
       for (const [posting, qty] of matches) add(posting, entry.cents / count * qty, entry.mode, entry.date);
     } else unmatched.push(entry);
   }
+  // 兜底：找不到订单/包裹的广告费（主单号写错、或拆单后包裹缺失），
+  // 不能丢掉也不能硬塞给某个订单 —— 统一归到「主单级费用」（order_number 仍是导入表里的主单号），
+  // 月度汇总里落在「其他状态订单（主单级费用）」组，和拆不到包裹的流水一样按发生月归月。
+  // ⚠ 不能改写 entry.order_number（导入表按 订单号+SKU+模式 去重核对），只在返回里单独列出。
+  for (const entry of unmatched) matchedRows.push({ posting_number: entry.order_number, cents: entry.cents, mode: entry.mode, date: entry.date, loose: true });
   return { centsByPosting, cpoByPosting, cpcByPosting, unmatched, matchedRows };
 }
 
@@ -137,13 +163,13 @@ export function dailySettlementReport(base, { month, orders = [], accruals = [],
   //   54 = 商品推广·按订单付费，41 = 商品推广·按点击付费
   // 按包裹号关联；凭证只挂了主单号时，若该主单只有一个包裹就归到包裹上
   const adjCpo = new Map(), adjCpc = new Map();
+  const siblings = new Map();
+  for (const order of metadata.values()) {
+    const parent = parentOf(order.posting_number);
+    if (!siblings.has(parent)) siblings.set(parent, []);
+    siblings.get(parent).push(order.posting_number);
+  }
   if (byAccrualMonth) {
-    const siblings = new Map();
-    for (const order of metadata.values()) {
-      const parent = parentOf(order.posting_number);
-      if (!siblings.has(parent)) siblings.set(parent, []);
-      siblings.get(parent).push(order.posting_number);
-    }
     for (const entry of accruals) {
       if ((entry.source || 'ozon') !== 'ad_report') continue;
       const day = String(entry.date || '').slice(0, 10);
@@ -242,6 +268,15 @@ export function dailySettlementReport(base, { month, orders = [], accruals = [],
     for (const [id, share] of shares) addOutside(id, moneyCents(share.amount));
   }
   const raw = new Map(accruals.map((entry) => [entry.accrual_id, entry]));
+  // 归到「主单级费用」的未匹配广告费：按 单号|月份|类型 汇总，挂在主单级虚拟行上
+  // 只认导入表里匹配不到订单/包裹的行（matchOrderAdRows 的 unmatched）：它们已被写成挂主单号/异常单号的
+  // ad_report 凭证。已经匹配到具体订单的广告按「订单自己结算日期归月」，不在这里重复算（否则会在
+  // 广告发生的月份凭空多出一笔主单级费用，而订单的结算月里又算一次）。
+  const looseAds = new Map();
+  for (const entry of unmatched) {
+    const key = `${entry.order_number}|${String(entry.date).slice(0, 7)}|${entry.mode}`;
+    looseAds.set(key, (looseAds.get(key) || 0) + Math.abs(entry.cents));
+  }
   const adjustments = new Map();
   for (const ledger of base.ledger) {
     if (!byAccrualMonth && whd.has(ledger.posting_number)) continue;
@@ -354,6 +389,53 @@ export function dailySettlementReport(base, { month, orders = [], accruals = [],
       unresolved_parents: key === 'total' ? base.summary.unresolved_parents : 0,
     };
   };
+  // ⚠ 未匹配广告费的「主单级费用」虚拟行必须在 summarize(rows) 之前追加进 rows，
+  //   否则顶部合计（summary.advertising_rub / children 的「其他状态订单」组）不会包含这部分钱。
+  // 未匹配广告费（找不到订单 / 订单还在途）→ 追加「主单级费用」虚拟行（与本单号本月已有的主单级行合并）
+  if (looseAds.size) {
+    const looseRow = new Map(rows.filter((row) => row.loose_month && row.loose_month === month && row.raw_status === 'loose')
+      .map((row) => [row.posting_number, row]));
+    const byPosting = new Map();
+    for (const [key, cents] of looseAds) {
+      const [posting_number, m, mode] = key.split('|');
+      if (m !== month) continue;
+      const slot = byPosting.get(posting_number) || { cpo: 0, cpc: 0, dates: [] };
+      if (mode === 'cpc') slot.cpc += cents; else slot.cpo += cents;
+      byPosting.set(posting_number, slot);
+    }
+    const lastDates = new Map();
+    for (const entry of unmatched) {
+      if (String(entry.date || '').slice(0, 7) !== month) continue;
+      const slot = lastDates.get(entry.order_number) || [];
+      if (entry.date && !slot.includes(entry.date)) slot.push(entry.date);
+      lastDates.set(entry.order_number, slot);
+    }
+    for (const [posting_number, slot] of byPosting) {
+      const cpo = slot.cpo / 100, cpc = slot.cpc / 100, ad = cpo + cpc;
+      const existing = looseRow.get(posting_number);
+      if (existing) {
+        existing.advertising_cpo_rub = rounded((existing.advertising_cpo_rub || 0) + cpo);
+        existing.advertising_cpc_rub = rounded((existing.advertising_cpc_rub || 0) + cpc);
+        existing.advertising_rub = rounded((existing.advertising_rub || 0) + ad);
+        existing.receipt_rub = rounded((existing.receipt_rub || 0) - ad);
+        existing.receipt_cny = existing.receipt_cny == null ? null : rounded(existing.receipt_cny - ad * base.summary.exchange_rate);
+        existing.platform_net_rub = rounded((existing.platform_net_rub || 0) - ad);
+        continue;
+      }
+      const date = lastDates.get(posting_number)?.slice().sort().pop() || null;
+      rows.push({
+        posting_number, status: '主单级费用', raw_status: 'loose', ordered_at: date ? `${date}T00:00:00Z` : null,
+        settled_date: null, order_settled_date: null, accrual_date: date, order_type: '主单级费用', cancel_reason: '',
+        income_rub: null, ozon_fees_rub: null,
+        advertising_cpo_rub: cpo, advertising_cpc_rub: cpc, allocated_ad_rub: null, advertising_rub: ad,
+        receipt_rub: rounded(-ad), receipt_cny: base.summary.exchange_rate ? rounded(-ad * base.summary.exchange_rate) : null,
+        purchase_cny: null, label_cny: null, profit_cny: null, version: 0, margin_pct: null,
+        platform_net_rub: rounded(-ad), low_income: false, no_accrual: false, metadata_missing: false,
+        pending_positive: false, pending_negative: false, cost_in_month: false, allocation_date: null,
+        allocation_order_count: null, advertising_state: 'not_synced', loose_month: month, loose_flows: 1,
+      });
+    }
+  }
   const summary = summarize(rows);
   summary.children = Object.entries(SETTLEMENT_GROUPS).map(([key, label]) => summarize(rows.filter((row) => settlementGroup(row) === key), key, label)).filter((g) => g.group !== 'other' || g.orders);
   summary.unallocated_ad_days = unallocated.length;
@@ -361,6 +443,10 @@ export function dailySettlementReport(base, { month, orders = [], accruals = [],
     summary.order_ad_report_verified = orderAdsChecked;
     summary.unmatched_order_ad_rows = unmatched.length;
     summary.unmatched_order_ad_rub = unmatched.reduce((sum, entry) => sum + entry.cents, 0) / 100;
+    summary.loose_ads = [...looseAds.entries()].map(([key, cents]) => {
+      const [posting_number, month, mode] = key.split('|');
+      return { posting_number, month, mode, cents };
+    });
     summary.ad_without_finance_orders = adsWithoutFinance.size;
     summary.ad_without_finance_rub = [...adsWithoutFinance.values()].reduce((sum, cents) => sum + cents, 0) / 100;
   }
@@ -380,6 +466,13 @@ export function settlementExceptions(report, group, kind) {
   if (kind === 'unresolved') {
     if (group !== 'total') throw fail('未匹配流水仅属于月度合计');
     return (report.unresolved || report.pending.filter((entry) => !entry.postings.length)).slice().sort((a, b) => a.date.localeCompare(b.date) || a.accrual_id.localeCompare(b.accrual_id));
+  }
+  if (kind === 'awaiting') {
+    // 待结算：订单已发货、已产生费用，但还没有结算日期（没签收、没货款），所以不进本月报表。
+    // 这是分类视图，不是异常——用它让用户能点开看到「哪些单被挡在报表外面」。
+    if (group !== 'total') throw fail('待结算订单仅属于月度合计');
+    return (report.awaiting || []).slice()
+      .sort((a, b) => String(a.ordered_at || '').localeCompare(String(b.ordered_at || '')) || a.posting_number.localeCompare(b.posting_number));
   }
   const filters = {
     receipt_rub: (row) => row.receipt_rub == null,

@@ -256,6 +256,13 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
   // 推广-订单=按订单付费(ad_report 54)；推广-点击=按点击付费(ad_report 41)；分摊来自 41 按日均摊表。
   function orderAggregates(data) {
     const metadata = new Map(data.orders.map((order) => [order.posting_number, order]));
+    // 逐单导入里没匹配到订单/包裹的广告费（主单号写错、数量小）→ 归到「主单级费用」虚拟行。
+    // 只认导入表里「匹配不到」的（matchOrderAdRows 的 unmatched）：它们已经变成挂主单号/异常单号的
+    // ad_report 凭证，正常匹配到包裹的凭证不在这里重复计算。
+    const looseAdKeys = new Set();
+    for (const entry of matchOrderAdRows(data.orderAdEntries || [], data.orders || []).unmatched) {
+      looseAdKeys.add(`${entry.order_number}:${entry.sku}:${entry.mode}`);
+    }
     const siblings = new Map();
     for (const order of data.orders) {
       const parent = parentOf(order.posting_number);
@@ -414,6 +421,58 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
         advertising_state: 'not_synced', loose_month: item.month, loose_flows: item.flows,
       });
     }
+    // 逐单导入里匹配不到订单/包裹的广告费（多为主体号写错、金额又小）→ 归到「主单级费用」
+    // 虚拟行：与本单号本月已有的主单级行（loose）合并，不单独再加一行；没有就新建一行。
+    // 金额口径：未匹配广告费记为推广费（advertising_cpo_rub），实收 = 0 − 广告费。
+    // ⚠ looseAdKeys 定义在 orderAggregates() 里，buildOrderRows 是另一个函数作用域，
+    //   这里必须自己再算一遍（否则 ReferenceError: looseAdKeys is not defined）。
+    const looseAdKeys = new Set();
+    for (const entry of matchOrderAdRows(data.orderAdEntries || [], data.orders || []).unmatched) {
+      looseAdKeys.add(`${entry.order_number}:${entry.sku}:${entry.mode}`);
+    }
+    const looseAdMap = new Map();
+    const addLooseAd = (unit, month, mode, cents, date) => {
+      if (!unit || !month || !cents) return;
+      const key = `${unit}|${month}`;
+      const item = looseAdMap.get(key) || { unit, month, cpo: 0, cpc: 0, dates: [] };
+      if (mode === 'cpc') item.cpc += Math.abs(cents); else item.cpo += Math.abs(cents);
+      if (date && !item.dates.includes(date)) item.dates.push(date);
+      looseAdMap.set(key, item);
+    };
+    for (const entry of data.orderAdEntries || []) {
+      if (!looseAdKeys.has(`${entry.order_number}:${entry.sku}:${entry.mode}`)) continue;
+      addLooseAd(String(entry.order_number || ''), String(entry.date || '').slice(0, 7), entry.mode, Number(entry.cents) || 0, entry.date);
+    }
+    for (const item of looseAdMap.values()) {
+      const lastDate = item.dates.slice().sort().pop() || null;
+      const cpo = item.cpo / 100, cpc = item.cpc / 100, ad = cpo + cpc;
+      const existingRow = list.find((row) => row.loose_month === item.month && row.posting_number === item.unit);
+      if (existingRow) {
+        existingRow.advertising_cpo_rub = rounded((existingRow.advertising_cpo_rub || 0) + cpo);
+        existingRow.advertising_cpc_rub = rounded((existingRow.advertising_cpc_rub || 0) + cpc);
+        existingRow.advertising_rub = rounded((existingRow.advertising_rub || 0) + ad);
+        existingRow.receipt_rub = rounded((existingRow.receipt_rub || 0) - ad);
+        existingRow.receipt_cny = rate ? rounded(existingRow.receipt_rub * rate) : null;
+        existingRow.platform_net_rub = rounded(existingRow.receipt_rub);
+        existingRow.loose_flows = (existingRow.loose_flows || 0) + 1;
+      } else {
+        list.push({
+          posting_number: item.unit,
+          status: MONTHLY_FEE_TYPE, raw_status: 'loose',
+          ordered_at: lastDate ? `${lastDate}T00:00:00Z` : null,
+          settled_date: null, order_settled_date: null, accrual_date: lastDate,
+          order_type: MONTHLY_FEE_TYPE, cancel_reason: '',
+          income_rub: null, ozon_fees_rub: null,
+          advertising_cpo_rub: cpo, advertising_cpc_rub: cpc, allocated_ad_rub: null, advertising_rub: ad,
+          receipt_rub: rounded(-ad), receipt_cny: rate ? rounded(-ad * rate) : null,
+          purchase_cny: null, label_cny: null, profit_cny: null, version: 0,
+          margin_pct: null, platform_net_rub: rounded(-ad), low_income: false, no_accrual: false,
+          metadata_missing: false, pending_positive: false, pending_negative: false,
+          cost_in_month: false, allocation_date: null, allocation_order_count: null,
+          advertising_state: 'not_synced', loose_month: item.month, loose_flows: 1,
+        });
+      }
+    }
     list.loose = loose;
     return list;
   }
@@ -561,8 +620,10 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
         coverage: { complete: true, checked_days: 1 },
       };
     };
+    // 月度汇总按月份**倒序**展示：最新的月在最上面（12月 → 11月 → 10月），「未结算」固定垫在最后。
+    // 用户 2026-12-15 明确要求：不要先展示 10 月。
     const months = [...new Set([...buckets.keys()].map((key) => key.split('|')[0]))]
-      .filter((month) => month !== 'unsettled' && month >= SUMMARY_START).sort();
+      .filter((month) => month !== 'unsettled' && month >= SUMMARY_START).sort().reverse();
     const list = months.map((month) => ({
       ...build(month, `${month.slice(0, 4)}年${Number(month.slice(5, 7))}月`, false),
       children: SUMMARY_GROUPS.map(([group, name]) => build(`${month}|${group}`, name, true, group)),
@@ -1225,8 +1286,17 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       }
       const missing = await fetchOrders(ctx, start, run.id);
       await updateSettledFromSales(ctx);
+      // 滞后补偿：Ozon 的费用常晚 1~5 天才出账，把最近 N 天重拉一遍（已同步过的日期不重复拉）
+      // 放在 rebuildClickAllocations 之前，这样补偿进来的 41 也会一起参与分摊重算
+      const comp = await compensateRecentDays(ctx, run, shanghaiDate(), days).catch((error) => {
+        logger.warn('[sync-compensate]', ctx.storeId, error.message);
+        return { days: 0, added: 0, dates: [] };
+      });
+      const compensateDates = days.slice();
+      for (const d of (comp.dates || [])) if (!compensateDates.includes(d)) compensateDates.push(d);
+      if (comp.added) logger.info('[sync-compensate]', ctx.storeId, `补拉最近 ${comp.days} 天，新增 ${comp.added} 条`);
       // 结算流水更新后重算 41 点击广告分摊：这一区间内每天的 41 可能新增或变动
-      await rebuildClickAllocations(db, ctx, days).catch((error) => { logger.warn('[click-alloc]', error.message); });
+      await rebuildClickAllocations(db, ctx, compensateDates).catch((error) => { logger.warn('[click-alloc]', error.message); });
       const adsReady = await syncAdvertising(ctx, run.id);
       const message = missing ? `应计流水已更新，${missing} 单资料待补充` : adsReady ? '应计流水、全部订单及每日广告费已更新' : '财务和订单已更新；广告可导入后台日报或配置Performance授权';
       await query(`UPDATE app_statistics_runs SET status='succeeded',message=$2,records=$3,finished_at=now(),updated_at=now() WHERE id=$1`, [run.id, message, fetched]);
@@ -1254,6 +1324,52 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
     if (to > shanghaiDate()) throw fail('结束日期不能晚于今天');
     if (datesBetween(from, to).length > 400) throw fail('单次拉取范围不能超过 400 天');
     return { from, to };
+  }
+  // 延迟补偿窗口：每次同步都顺带把「最近 N 天」重拉一遍。
+  // 【为什么需要】Ozon 的费用常常晚 1~5 天才记账（例如 2026-12-12 / 12-13 的广告费 54，
+  //   12-08~12-10 同步时接口里根本没有，等平台后来补上时我们已经不再拉这两天）。
+  //   自动同步只拉「昨天→今天」，历史日期一旦漏就再也不会回补 → 这里在每次同步收尾时补一遍。
+  // 【做法】只重拉 [今天-N, 今天-1]（今天不碰，今天还在出账），走同一个 fetchDay()，
+  //   它内部是 replaceDay() 整日覆盖：数据没变就跳过（isDeepStrictEqual），变了才重写，
+  //   不会产生重复、也不会误删逐单报表写入的 source=ad_report 行（replaceDay 只删 ozon 源）。
+  const COMPENSATE_DAYS = 14;
+  // 算出去重后的补偿日期（已同步过的日期不重复拉）
+  function compensateDays(todayStr, already) {
+    const have = new Set(already || []);
+    const out = [];
+    const t = new Date(`${todayStr}T00:00:00Z`);
+    for (let i = 1; i <= COMPENSATE_DAYS; i++) {
+      const d = new Date(t.getTime() - i * 86400000).toISOString().slice(0, 10);
+      if (d < SYNC_MIN_DATE) break;
+      if (!have.has(d)) out.push(d);
+    }
+    return out;
+  }
+  // 补偿拉取：返回实际重写的天数 + 新增条数（日志/状态用，不影响主流程成败）
+  // 窗口 = 今天-1 往前 14 天（**不含今天**：今天还在出账，重拉会把尚未出全的数据覆盖成半截）。
+  // 主流程已覆盖的日期跳过不重复拉；「昨天」不跳过 —— 它是 D-1 顺延/延迟最常出账的一天，
+  // 主流程 daily 的「昨天→今天」已经拉过一次，这里再拉一次确认（数据没变 replaceDay 会直接跳过）。
+  async function compensateRecentDays(ctx, run, todayStr, already) {
+    const have = new Set((already || []).filter((d) => d !== shiftDay(todayStr, -1)));
+    const days = compensateDays(todayStr, have);
+    if (!days.length) return { days: 0, added: 0, dates: [] };
+    let added = 0;
+    for (const date of days) {
+      try {
+        const before = Number((await query(`SELECT count(*)::int AS n FROM app_statistics_accruals
+          WHERE user_id=$1 AND store_id=$2 AND accrued_date=$3 AND coalesce(payload->>'source','ozon')='ozon'`,
+          [ctx.userId, ctx.storeId, date])).rows[0]?.n || 0);
+        const n = await fetchDay(ctx, date, run.id);
+        if (n > before) added += n - before;
+      } catch (error) {
+        logger.warn('[sync-compensate]', ctx.storeId, date, error.message);
+      }
+    }
+    return { days: days.length, added, dates: days };
+  }
+  // 加减天数（UTC 纯日期）
+  function shiftDay(dateStr, n) {
+    return new Date(Date.parse(`${dateStr}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
   }
   async function startSync(ctx, month, trigger = 'manual', range = null) {
     validMonth(month);
@@ -1758,6 +1874,11 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       //      边界内多出来的那笔就是它顺延过来的（11/01 含 10/31 的 13,713.96 属于这种）
       const firstDate = checks.length ? checks[0].date : null;
       const lastDate = checks.length ? checks[checks.length - 1].date : null;
+      // 边界外那天的「逐单导入合计」：用来把 outside 的 54 拆成「它自己的 + 顺延过去的」
+      const outsideCsv = new Map((await client.query(`
+        SELECT to_char(ad_date,'YYYY-MM-DD') AS d, round(sum(cents)/100.0,2) AS amt
+        FROM app_statistics_order_ad_entries WHERE user_id=$1 AND store_id=$2
+        GROUP BY 1`, [ctx.userId, ctx.storeId])).rows.map((r) => [r.d, Number(r.amt)]));
       for (const c of checks) {
         if (!pairable(c)) continue;
         if (c.date !== firstDate && c.date !== lastDate) continue;
@@ -1765,9 +1886,17 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
           const outside = adjacent(c.date, delta);
           if (dateMap.has(outside)) continue; // 文件内有这天，已在上一步按相邻配对处理
           if (dbDaily.has(outside)) {
-            // a) 边界外有记录：金额必须正好抵掉这笔差额
-            if (Math.abs(Math.abs(c.diff) - dbDaily.get(outside)) > 0.01) continue;
+            // a) 边界外有记录：钱被记到了边界外那天。
+            //    要看两天：outside 库里拿到的 54 = 它自己那天的逐单导入 + 从边界内顺延过去的量。
+            //    ⚠ 不能直接拿 |c.diff| 跟 dbDaily(outside) 比：outside 自己往往也有逐单导入数据，
+            //      那样 dbDaily(outside) 会大于这一笔差额，永远配不上（11/30 配 12/01 就是踩了这个坑：
+            //      12-01 的 54 = 15,136.60，而 11-30 的差额只有 6,690.16，差的 8,446.44 是 12-01 自己的）。
+            //    正确判据：dbDaily(outside) − 边界外那天的逐单导入合计 == |c.diff|
+            const outsideOwn = outsideCsv.get(outside) ?? 0;
+            const carried = Math.round((dbDaily.get(outside) - outsideOwn) * 100) / 100;
+            if (Math.abs(Math.abs(c.diff) - carried) > 0.01) continue;
             c.status = 'shift'; c.shift_with = outside; c.shift_outside = true;
+            c.outside_amount = carried;
           } else if (delta === -1 && c.date === firstDate
             && c.db != null && c.db > 0 && Math.abs(c.csv - c.db) > 0.01) {
             // b) 文件首日 + 库里那天有记录但金额偏大 + 前一天库里没有 54
@@ -1820,8 +1949,10 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       };
       // 归集到具体包裹的
       for (const row of matchedRows) pushAd(row.posting_number, row.cents, row.mode, row.date);
-      // 匹配不到包裹的（多为主单号对不上或多包裹分不清），按主单号记，保证广告总额不丢
-      for (const row of unmatched) pushAd(row.order_number, row.cents, row.mode, row.date);
+      // 匹配不到包裹的（多为主单号对不上或多包裹分不清）**不写结算明细凭证**：
+      // 它们由报表侧按「主单级费用」虚拟行统计（lib/statistics-daily-report.js 的 looseAds +
+      // lib/statistics-analysis.js 的 looseAdKeys 都取自 matchOrderAdRows 的 unmatched）。
+      // 以前这里按主单号写了一条 ad:主单号:日期:模式 的凭证，又和虚拟行各算一遍 → 双重计数/对不上。
       const adPayloads = [...adLines.values()].map((line) => ({
         accrual_id: line.id,
         date: line.date,
@@ -2234,11 +2365,29 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       for (const r of rows) if (r.status === 'shiftable') r.status = 'diff';
       const sum = (k) => Math.round(rows.reduce((n, r) => n + Number(r[k] || 0), 0) * 100) / 100;
       const realDiff = rows.filter((r) => r.status === 'diff' || r.status === 'missing');
+      // 导入进度：最后导入到哪一天 + 从那之后到今天缺了哪几天（10 月之前不统计）
+      const PROGRESS_FROM = '2026-10-01';
+      const imported = rows.filter((r) => Number(r.entries) > 0 && r.date >= PROGRESS_FROM);
+      const lastImported = imported.length ? imported.reduce((max, r) => (r.date > max ? r.date : max), imported[0].date) : null;
+      const importMissing = [];
+      {
+        const have = new Set(imported.map((r) => r.date));
+        const t = lastImported ? new Date(`${lastImported}T00:00:00Z`) : new Date(`${PROGRESS_FROM}T00:00:00Z`);
+        if (lastImported) t.setUTCDate(t.getUTCDate() + 1);
+        const end = new Date(`${today}T00:00:00Z`);
+        while (t <= end) {
+          const d = t.toISOString().slice(0, 10);
+          if (!have.has(d)) importMissing.push(d);
+          t.setUTCDate(t.getUTCDate() + 1);
+        }
+      }
       res.json({ success: true, rows, min_date: SYNC_MIN_DATE, today,
+        progress: { last_date: lastImported, missing_dates: importMissing },
         summary: { days: rows.filter((r) => Number(r.entries) > 0).length,
           entries: rows.reduce((n, r) => n + Number(r.entries || 0), 0),
           cpo: sum('cpo'), cpc: sum('cpc'), db54: sum('db54'),
           diff: Math.round(realDiff.reduce((n, r) => n + r.diff, 0) * 100) / 100,
+          ok: rows.filter((r) => r.status === 'ok').length,
           shifted: rows.filter((r) => r.status === 'shift').length,
           missing: rows.filter((r) => r.status === 'missing').length } });
     });

@@ -138,10 +138,10 @@ export function buildSettlementReport({ month, accruals, orders, costs = [], set
     return states.get(posting);
   };
   const allocate = (posting, entry, amount, method) => {
-    const sum = state(posting);
-    sum.positive += Math.max(amount, 0);
-    sum.negative += Math.max(-amount, 0);
-    if (entry.date > sum.date) sum.date = entry.date;
+    const acc = state(posting);
+    acc.positive += Math.max(amount, 0);
+    acc.negative += Math.max(-amount, 0);
+    if (entry.date > acc.date) acc.date = entry.date;
     const types = entry.posting ? (entry.posting.products || []).flatMap((p) => (p.delivery?.services || []).map((s) => Number(s.type_id))) : feeTypes(entry);
     ledger.push({ posting_number: posting, accrual_id: entry.accrual_id, date: entry.date, amount_rub: rub(amount), method, types: [...new Set(types)] });
   };
@@ -151,9 +151,9 @@ export function buildSettlementReport({ month, accruals, orders, costs = [], set
     const acquiringRefund = amount > 0 && !entry.posting && isAcquiringFeeOnly(entry);
     for (const posting of candidates) {
       if (amount > 0) {
-        const sum = state(posting);
-        sum.pending_positive = true;
-        if (!acquiringRefund) sum.pending_non_acquiring_positive = true;
+        const acc = state(posting);
+        acc.pending_positive = true;
+        if (!acquiringRefund) acc.pending_non_acquiring_positive = true;
       }
       if (amount < 0) state(posting).pending_negative = true;
     }
@@ -187,12 +187,50 @@ export function buildSettlementReport({ month, accruals, orders, costs = [], set
   }
   const rate = settings.exchange_rate == null ? defaultRate : Number(settings.exchange_rate);
   const validRate = Number.isFinite(rate) && rate > 0 && rate <= 1;
-  const rows = [], excluded = [];
+  const rows = [], excluded = [], awaiting = [];
   for (const [posting, sum] of states) {
     const settlement = latest.get(posting) || null;
     const order = metadata.get(posting);
-    if (byAccrualMonth ? !sum.date : !settlement || settlement < start || settlement > end) {
-      excluded.push({ posting_number: posting, settled_date: settlement, income_rub: rub(sum.positive), ozon_fees_rub: rub(sum.negative) });
+    // 「记账日」= 订单表上的 settled_date（签收入账日 / 取消日），只有订单真正落地才有值。
+    // 不能用 settlement（= 最后一笔流水日）：在途单发货时就扣了广告费，流水日期非空，
+    // 但订单还没签收，不能算本月订单。
+    const booked = order?.settled_date || null;
+    // ─────────────── 订单是否进本月的判定（改前必读）───────────────
+    // 【业务规则 · 2026-12-11 修正】在途订单（settled_date 为空）一律不进报表。
+    //
+    //   settled_date 的语义（见 statistics-analysis.js updateSettledFromSales / writeSettledDates）：
+    //     · 非取消单 → 该订单首笔正数货款（POSTING）的应计日，也就是「签收入账」那天
+    //     · 取消单   → Ozon 后台的取消日
+    //     · 在途单   → 两种都没有，settled_date 为空
+    //
+    //   ⚠ 历史坑：这里曾经写成 `byAccrualMonth ? !sum.date : ...`，月度口径只看「有没有流水日期」，
+    //     把 settled_date 完全绕过。结果 4,065 个 delivering（运输中）订单因为「发货时就扣了
+    //     广告费/佣金/物流费」而有了 sum.date，被当成 11 月订单拉进报表：
+    //        · 订单数 2,645 → 7,382（虚增 4,737）
+    //        · 销售额 1,454,370 → 1,454,318（几乎没变，因为它们在途没有货款）
+    //        · 广告费 176,003 → 426,097（虚增 250,094，全被在途单背走）
+    //        · 毛利 22,303 → null
+    //     在途单的价值要等签收才确认，不能凭「发货时扣的费用」就进当月报表。
+    //
+    //   口径（用户 2026-12-11 定）：
+    //     ① **没有结算日期的订单不进报表，单列到「待结算」**（用户原话）。
+    //        这类订单已发货、已扣费，但还没签收/没货款，价值未确认。
+    //     ② **有结算日期的订单，按 settled_date 归属月份**。落在本月才算本月，
+    //        落在 12 月的不进 11 月（即使 11 月已扣广告费，那笔费用在 12 月体现）。
+    //        这样每张订单只在一个月出现一次，不会跨月重复，也不会出现「有费用没收入」的半张单。
+    if (!booked) {
+      // 待结算：用订单自身状态判断，不再依赖流水日期
+      awaiting.push({
+        posting_number: posting, status: order?.status || '',
+        status_name: order?.substatus === 'posting_in_pickup_point' ? '待买家取件' : (STATUS_NAMES[order?.status] || order?.status || '资料待核对'),
+        ordered_at: order ? (order.schema === 'fbo' ? (order.created_at || order.in_process_at) : (order.in_process_at || order.created_at)) : null,
+        last_accrual_date: sum.date || null,
+        income_rub: rub(sum.positive), ozon_fees_rub: rub(sum.negative),
+      });
+      continue;
+    }
+    if (booked < start || booked > end) {
+      excluded.push({ posting_number: posting, settled_date: booked, income_rub: rub(sum.positive), ozon_fees_rub: rub(sum.negative) });
       continue;
     }
     const cost = costMap.get(posting);
@@ -230,8 +268,19 @@ export function buildSettlementReport({ month, accruals, orders, costs = [], set
   const adRub = adManual === null ? rub(advertisingAuto) : settings.advertising_currency === 'RUB' ? adManual : validRate ? rounded(adManual / rate) : null;
   const shopOther = shop.filter((r) => !r.is_advertising).reduce((total, r) => total + moneyCents(r.total_amount.amount), 0);
   const shared = pending.filter((p) => p.postings.some((id) => selected.has(id)));
-  const sourceAllocatedPositive = ledger.reduce((n, r) => n + Math.max(moneyCents(r.amount_rub), 0), 0) + pending.reduce((n, r) => n + Math.max(moneyCents(r.amount_rub), 0), 0) + shop.reduce((n, r) => n + Math.max(moneyCents(r.amount_rub), 0), 0);
-  const sourceAllocatedNegative = ledger.reduce((n, r) => n + Math.max(-moneyCents(r.amount_rub), 0), 0) + pending.reduce((n, r) => n + Math.max(-moneyCents(r.amount_rub), 0), 0) + shop.reduce((n, r) => n + Math.max(-moneyCents(r.amount_rub), 0), 0);
+  // ─────────────── 总额校验 ───────────────
+  // 每一笔流水**在分配阶段**只会落到 ledger / pending / shop 三者之一，这三者是互斥且穷尽的，
+  // 所以对平只在这三者之间做。
+  //
+  // ⚠ 不要把 excluded / awaiting 算进来：它们不是「流水的落点」，而是**订单的落点**。
+  //   excluded / awaiting 里记的是整张订单在区间内所有流水的汇总（income_rub + ozon_fees_rub），
+  //   而同一批流水早已逐笔记进 ledger 了。再算一遍就是重复计数，
+  //   会稳定地报出「不平」：一条 -2 ₽ 的失败流水 → sourceNegative=200 而 allocated=400。
+  //   它们只是给前端展示「这张单为什么没进本月」用的分类视图。
+  const positiveOf = (list) => list.reduce((n, r) => n + Math.max(moneyCents(r.amount_rub), 0), 0);
+  const negativeOf = (list) => list.reduce((n, r) => n + Math.max(-moneyCents(r.amount_rub), 0), 0);
+  const sourceAllocatedPositive = positiveOf(ledger) + positiveOf(pending) + positiveOf(shop);
+  const sourceAllocatedNegative = negativeOf(ledger) + negativeOf(pending) + negativeOf(shop);
   if (sourceAllocatedPositive !== sourcePositive || sourceAllocatedNegative !== sourceNegative) throw fail('月度流水未对平，请检查数据', 500);
   const missingPurchase = rows.filter((r) => r.purchase_cny === null).length;
   const missingMetadata = rows.filter((r) => r.metadata_missing).length;
@@ -244,7 +293,7 @@ export function buildSettlementReport({ month, accruals, orders, costs = [], set
     ? netRub * rate - adManual : (netRub - adRub) * rate;
   const knownProfit = validRate && adCny !== null && coverage?.complete ? rounded(afterAdvertising - rub(sum('purchase_cny', profitRows)) - rub(sum('label_cny', profitRows))) : null;
   return {
-    rows, pending, unresolved, shop, excluded, ledger,
+    rows, pending, unresolved, shop, excluded, awaiting, ledger,
     summary: {
       month, orders: rows.length, normal_orders: rows.filter((r) => r.order_type === '正常销售订单').length,
       whd_orders: rows.filter((r) => r.order_type === 'WHD订单').length, income_rub: rub(sum('income_rub')), ozon_fees_rub: rub(sum('ozon_fees_rub')),
@@ -254,6 +303,13 @@ export function buildSettlementReport({ month, accruals, orders, costs = [], set
       profit_orders: profitRows.length, profit_excluded_orders: rows.length - profitRows.length,
       missing_purchase: missingPurchase, missing_metadata: missingMetadata, pending_rows: shared.length,
       unresolved_parents: unresolved.length,
+      // 待结算：订单已发货/已扣费，但还没有结算日期（没签收、没货款），不进本月报表
+      awaiting_settlement_orders: awaiting.length,
+      // 注意：income_rub / ozon_fees_rub 已经是正数，直接相加；reduce 的初始值 0 用了就不要再套 rub()
+      // （rub 会除以 100，把已经算好的合计再缩小 100 倍）
+      awaiting_settlement_income_rub: rounded(awaiting.reduce((n, r) => n + Number(r.income_rub || 0), 0)),
+      awaiting_settlement_fees_rub: rounded(awaiting.reduce((n, r) => n + Number(r.ozon_fees_rub || 0), 0)),
+      excluded_other_month_orders: excluded.length,
       low_income_orders: rows.filter((r) => r.low_income).length, income_unknown_orders: rows.filter((r) => r.income_rub === null).length,
       source_positive_rub: rub(sourcePositive), source_negative_rub: rub(sourceNegative), reconciliation_difference_rub: 0,
       latest_formal_cutoff: accruals.reduce((latest, r) => r.date > latest ? r.date : latest, ''), coverage,

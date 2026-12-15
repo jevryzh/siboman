@@ -43,8 +43,8 @@ window.SettlementDetailView = {
     const page = ref(1), pageSize = ref(100), loading = ref(false), syncing = ref(false), exporting = ref(false), error = ref('');
     const orderAdBusy = ref(false), orderAdInput = ref(null);
     const logVisible = ref(false), logLoading = ref(false), syncRuns = ref([]), syncMissingDates = ref([]), syncLast = ref('');
-    const adLogVisible = ref(false), adLogLoading = ref(false), adDays = ref([]), adMissing = ref([]), adSummary = ref({});
-    const checkVisible = ref(false), checkRows = ref([]), checkMessage = ref(''), checkTotal = ref(0), pendingEntries = ref([]);
+    const adLogVisible = ref(false), adLogLoading = ref(false), adDays = ref([]), adMissing = ref([]), adSummary = ref({}), adProgress = ref({ last_date: null, missing_dates: [] });
+    const checkVisible = ref(false), checkRows = ref([]), checkMessage = ref(''), checkTotal = ref(0), checkShifted = ref(0), checkOk = ref(0), checkForceMode = ref(false), pendingEntries = ref([]);
     const posting = ref(''), typeId = ref(''), category = ref(''), source = ref('');
     const stopped = false;
 
@@ -164,6 +164,17 @@ window.SettlementDetailView = {
         ElementPlus.ElMessage.success(`导入完成：写入 ${data.days_written} 天 / ${data.rows_written} 条，未变 ${data.days_unchanged} 天${data.click_alloc ? `；41 点击广告已重算 ${data.click_alloc.days} 天` : ''}`);
         await load();
         await openAdLog();
+        if (Array.isArray(data.checks) && data.checks.length) {
+          checkRows.value = data.checks.slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
+          checkMessage.value = data.days_written === 0
+            ? `导入完成 · 没有需要改动的天（${data.days} 天里 ${data.days_unchanged} 天与库里一致）`
+            : `导入完成 · 每天明细对比（${data.days} 天）`;
+          checkTotal.value = data.total_diff || 0;
+          checkShifted.value = data.shifted_days || 0;
+          checkOk.value = data.checks.filter((c) => c.status === 'ok').length;
+          checkForceMode.value = true;
+          checkVisible.value = true;
+        }
       } catch (e) {
         ElementPlus.ElMessage.error(e?.response?.data?.error || e?.message || '导入失败');
       } finally { orderAdBusy.value = false; pendingEntries.value = []; }
@@ -176,6 +187,7 @@ window.SettlementDetailView = {
         const r = await axios.get('/api/statistics/ad-import-log', { params: { store_id: sid() } });
         adDays.value = r.data.rows || [];
         adSummary.value = r.data.summary || {};
+        adProgress.value = r.data.progress || { last_date: null, missing_dates: [] };
       } catch (e) { error.value = message(e); }
       finally { adLogLoading.value = false; }
     }
@@ -290,10 +302,13 @@ window.SettlementDetailView = {
         catch (e) {
           const data = e?.response?.data;
           if (e?.response?.status === 409 && Array.isArray(data?.checks)) {
-            // 把每天的差异摊开给用户看，确认后再强制导入
-            checkRows.value = data.checks.filter((c) => c.status !== 'ok');
+            // 把每天的对比摊开给用户看（成功的也要看得到，确认后再强制导入）
+            checkRows.value = data.checks.slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
             checkMessage.value = data.message || '校验未通过';
             checkTotal.value = data.total_diff || 0;
+            checkShifted.value = data.shifted_days || 0;
+            checkOk.value = data.checks.filter((c) => c.status === 'ok').length;
+            checkForceMode.value = false;
             pendingEntries.value = entries;
             checkVisible.value = true;
             return;
@@ -303,10 +318,21 @@ window.SettlementDetailView = {
         const data = response.data;
         ElementPlus.ElMessage.success(`导入完成：写入 ${data.days_written} 天 / ${data.rows_written} 条，未变 ${data.days_unchanged} 天，匹配 ${data.matched_orders} 单 · ₽${money(data.matched_rub)}`);
         if (data.click_alloc) ElementPlus.ElMessage.info(`41 点击广告已按日重算：${data.click_alloc.days} 天 / ${data.click_alloc.rows} 单 · ₽${money(data.click_alloc.amount_rub)}`);
-        if (data.unmatched_entries) ElementPlus.ElMessage.warning(`有 ${data.unmatched_entries} 条未能归到订单（₽${money(data.unmatched_rub)}）`);
+        if (data.unmatched_entries) ElementPlus.ElMessage.info(`有 ${data.unmatched_entries} 条广告费（₽${money(data.unmatched_rub)}）找不到订单，已归到「主单级费用」`);
         if (data.shifted_days) ElementPlus.ElMessage.info(`${data.shifted_days} 天因结算日顺延已自动平衡（相邻两天差额互相抵消）`);
         await load();
         await openAdLog();
+        // 导入完成后把每天的对比结果摊开给用户复核（含「匹配」「顺延」的天）
+        if (Array.isArray(data.checks) && data.checks.length) {
+          checkRows.value = data.checks.slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
+          checkMessage.value = data.days_written === 0
+            ? `导入完成 · 没有需要改动的天（${data.days} 天里 ${data.days_unchanged} 天与库里一致）`
+            : `导入完成 · 每天明细对比（${data.days} 天）`;
+          checkTotal.value = data.total_diff || 0;
+          checkShifted.value = data.shifted_days || 0;
+          checkOk.value = data.checks.filter((c) => c.status === 'ok').length;
+          checkVisible.value = true;
+        }
       } catch (e) {
         const msg = e?.response?.data?.error || e?.message || '导入失败';
         if (msg && !msg.includes('cancel')) ElementPlus.ElMessage.error(msg);
@@ -329,8 +355,8 @@ window.SettlementDetailView = {
       typeName, categoryName, money, load, applyFilter, resetFilters, rangeChanged, pageChanged,
       syncNow, copyUnit, exportCsv, orderAdBusy, orderAdInput, importOrderAd,
       logVisible, logLoading, syncRuns, syncMissingDates, syncLast, openLog,
-      adLogVisible, adLogLoading, adDays, adMissing, adSummary, openAdLog,
-      checkVisible, checkRows, checkMessage, checkTotal, forceImport };
+      adLogVisible, adLogLoading, adDays, adMissing, adSummary, adProgress, openAdLog,
+      checkVisible, checkRows, checkMessage, checkTotal, checkShifted, checkOk, checkForceMode, forceImport };
   },
 
   template: `
@@ -511,25 +537,42 @@ window.SettlementDetailView = {
 
     <el-dialog v-model="adLogVisible" title="逐单广告" width="940px" top="4vh" class="statistics-dialog">
       <div v-loading="adLogLoading">
-        <div class="statistics-metrics statistics-metrics-dialog" style="margin-bottom:10px">
-          <div><span>已导入天数</span><strong>{{adSummary.days || 0}}<small>天</small></strong></div>
-          <div><span>明细条数</span><strong>{{Number(adSummary.entries || 0).toLocaleString('zh-CN')}}</strong></div>
-          <div><span>结算广告</span><strong>{{money(adSummary.db54)}}<small>₽</small></strong><small>type 54 合计</small></div>
-          <div><span>按订单付费</span><strong>{{money(adSummary.cpo)}}<small>₽</small></strong></div>
-          <div><span>按点击付费</span><strong>{{money(adSummary.cpc)}}<small>₽</small></strong></div>
-          <div><span>真差异</span><strong :class="{'statistics-negative': Math.abs(adSummary.diff || 0) > 0.01}">{{money(adSummary.diff)}}<small>₽</small></strong>
-            <small>顺延 {{adSummary.shifted || 0}} 天 · 缺明细 {{adSummary.missing || 0}} 天</small></div>
+        <div class="ad-progress">
+          <template v-if="adProgress.last_date">
+            <span>最新数据到 <b>{{adProgress.last_date}}</b></span>
+            <template v-if="(adProgress.missing_dates || []).length">
+              <span class="ad-progress-warn">· {{adProgress.missing_dates[0]}} 至今缺 <b>{{adProgress.missing_dates.length}}</b> 天<span class="ad-progress-list" :title="adProgress.missing_dates.join('、')">（{{adProgress.missing_dates[0]}} ～ {{adProgress.missing_dates[adProgress.missing_dates.length - 1]}}）</span></span>
+            </template>
+            <template v-else><span class="ad-progress-ok">· 之后到今天没有缺</span></template>
+          </template>
+          <template v-else><span class="ad-progress-warn">还没有导入过逐单广告</span></template>
+        </div>
+        <div class="ad-rules">
+          <b>匹配逻辑</b>：Ozon 结算明细里的广告费（结算广告 = 科目 54 按订单付费）会与逐单导入的「按订单付费(CPO) + 按点击付费(CPC)」逐日比对，<b>两者金额相等</b>即判「匹配」；<b>相差一天且金额相等</b>的，判「顺延抵消」；
+          结算有而明细没导的，标「缺明细」；既没结算也没导的，标「两边都没有」。系统抓取的广告费来自 Ozon 结算，逐单明细来自你导入的订单报告，两边对不上才需要人工看。
         </div>
 
         <el-table :data="adDays" border size="small" height="360" empty-text="还没有导入过逐单广告">
           <el-table-column prop="date" label="广告日期" width="112" fixed/>
           <el-table-column label="结算广告 ₽" width="128" align="right">
+            <template #header>
+              <div class="ad-col-head">结算广告 ₽</div>
+              <div class="ad-col-sub">系统抓取广告费用</div>
+            </template>
             <template #default="{row}">{{money(row.db54)}}</template>
           </el-table-column>
           <el-table-column label="按订单付费 ₽" width="128" align="right">
+            <template #header>
+              <div class="ad-col-head">按订单付费 ₽</div>
+              <div class="ad-col-sub">导入 cpo</div>
+            </template>
             <template #default="{row}">{{Number(row.cpo) ? money(row.cpo) : '—'}}</template>
           </el-table-column>
           <el-table-column label="按点击付费 ₽" width="128" align="right">
+            <template #header>
+              <div class="ad-col-head">按点击付费 ₽</div>
+              <div class="ad-col-sub">导入 cpc</div>
+            </template>
             <template #default="{row}">{{Number(row.cpc) ? money(row.cpc) : '—'}}</template>
           </el-table-column>
           <el-table-column prop="entries" label="明细条数" width="92" align="right"/>
@@ -538,6 +581,10 @@ window.SettlementDetailView = {
               <span :style="{color: row.status === 'diff' ? '#b45309' : row.status === 'shift' || row.status === 'ok' ? '#15803d' : '#94a3b8', fontWeight: 600}">
                 {{row.status === 'none' || row.status === 'missing' ? '—' : money(row.diff)}}
               </span>
+              <el-tag size="small" style="margin-left:6px"
+                :type="row.status === 'ok' ? 'success' : row.status === 'shift' ? 'success' : row.status === 'diff' ? 'warning' : 'info'">
+                {{row.status === 'ok' ? '匹配' : row.status === 'shift' ? '顺延' : row.status === 'diff' ? '差异' : row.status === 'missing' ? '缺明细' : '无'}}
+              </el-tag>
               <div v-if="row.shift_with" class="statistics-cell-note">与 {{row.shift_with}} 顺延抵消</div>
               <div v-else-if="row.status === 'missing'" class="statistics-cell-note">结算有、明细未导入</div>
               <div v-else-if="row.status === 'none'" class="statistics-cell-note">两边都没有</div>
@@ -550,43 +597,50 @@ window.SettlementDetailView = {
           <input ref="orderAdInput" type="file" accept=".xlsx,.xls" hidden @change="importOrderAd"/>
           <div class="statistics-meta" style="margin-top:8px;line-height:1.75;white-space:normal">
             <b>导出路径</b>：Ozon 卖家后台 → 广告 → 报表 → <b>按订单支付（部分商品）</b> → 选择日期范围 → 下载 Excel<br>
-            对比口径：结算明细的 type 54 = 按订单付费 + 按点击付费；相差一天且金额相等的，自动判为顺延抵消。
+            逐日核对：结算广告 = 导入 cpo + 导入 cpc；相差一天且金额相等的，自动判为顺延抵消。
           </div>
         </div>
       </div>
     </el-dialog>
 
-    <el-dialog v-model="checkVisible" title="校验未通过" width="720px" top="9vh" class="statistics-dialog">
-      <el-alert type="warning" :closable="false" show-icon :title="checkMessage"/>
+    <el-dialog v-model="checkVisible" :title="checkForceMode ? '导入完成 · 每日明细对比' : '校验未通过'" width="760px" top="9vh" class="statistics-dialog">
+      <el-alert :type="checkForceMode ? 'success' : 'warning'" :closable="false" show-icon :title="checkMessage"/>
       <div class="statistics-meta" style="margin:10px 0 8px;white-space:normal">
         整期差额合计 <b style="color:#b45309">{{money(checkTotal)}} ₽</b>
-        · 标「顺延」的是相邻两天互相抵消，会自动平衡；只有标「差异」的才需要人工判断
+        · 共 {{checkRows.length}} 天：匹配 <b style="color:#15803d">{{checkOk}}</b> 天
+        · 顺延 <b style="color:#15803d">{{checkShifted}}</b> 天（相邻两天互相抵消，自动平衡）
+        · 只有标「差异」的才需要人工判断
       </div>
-      <el-table :data="checkRows" border size="small" height="280">
+      <el-table :data="checkRows" border size="small" height="300">
         <el-table-column prop="date" label="日期" width="118"/>
+        <el-table-column label="结算明细" width="140" align="right">
+          <template #default="{row}">{{row.db == null ? '0（无 54 广告费）' : money(row.db)}}</template>
+        </el-table-column>
         <el-table-column label="文件合计" width="140" align="right">
           <template #default="{row}">{{money(row.csv)}}</template>
         </el-table-column>
-        <el-table-column label="结算明细" width="140" align="right">
-          <template #default="{row}">{{row.db == null ? '0（无记录）' : money(row.db)}}</template>
-        </el-table-column>
-        <el-table-column label="差额" align="right" width="150">
+        <el-table-column label="差额" align="right" width="160">
           <template #default="{row}">
-            <span :style="{color: row.status === 'shift' ? '#15803d' : '#b45309', fontWeight:600}">{{money(row.diff)}}</span>
+            <span :style="{color: (row.status === 'ok' || row.status === 'shift') ? '#15803d' : '#b45309', fontWeight:600}">{{money(row.diff)}}</span>
             <div v-if="row.shift_with" class="statistics-cell-note">与 {{row.shift_with}} 抵消</div>
           </template>
         </el-table-column>
         <el-table-column label="判定" width="86" align="center">
           <template #default="{row}">
-            <el-tag size="small" :type="row.status === 'shift' ? 'success' : row.status === 'missing' ? 'info' : 'warning'">
-              {{row.status === 'shift' ? '顺延' : row.status === 'missing' ? '缺记录' : '差异'}}
+            <el-tag size="small" :type="row.status === 'ok' ? 'success' : row.status === 'shift' ? 'success' : row.status === 'missing' ? 'info' : 'warning'">
+              {{row.status === 'ok' ? '匹配' : row.status === 'shift' ? '顺延' : row.status === 'missing' ? '缺记录' : '差异'}}
             </el-tag>
           </template>
         </el-table-column>
       </el-table>
       <template #footer>
-        <el-button @click="checkVisible = false">取消</el-button>
-        <el-button type="warning" :loading="orderAdBusy" @click="forceImport">仍要导入</el-button>
+        <template v-if="checkForceMode">
+          <el-button type="primary" @click="checkVisible = false">知道了</el-button>
+        </template>
+        <template v-else>
+          <el-button @click="checkVisible = false">取消</el-button>
+          <el-button type="warning" :loading="orderAdBusy" @click="forceImport">仍要导入</el-button>
+        </template>
       </template>
     </el-dialog>
   </section>`,

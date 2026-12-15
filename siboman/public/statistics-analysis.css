@@ -291,3 +291,17 @@ body:has(.statistics-workbench) .erp-route-page { padding:14px 20px; }
   .order-workbench .statistics-heading .statistics-actions { flex-wrap:wrap; justify-content:flex-start; }
   .order-workbench .order-tool-row { flex-direction:column; align-items:stretch; }
 }
+
+/* 逐单广告弹窗：顶部进度条 + 匹配逻辑说明 + 列头小字 */
+.ad-progress { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; padding:10px 14px; margin-bottom:10px;
+  background:#f4f8f6; border:1px solid #d8e8e0; border-radius:4px; font-size:13px; color:#26343c; }
+.ad-progress b { font-weight:600; color:#0f5132; font-variant-numeric:tabular-nums; }
+.ad-progress .ad-progress-warn { color:#b45309; }
+.ad-progress .ad-progress-ok { color:#15803d; }
+.ad-rules { margin-bottom:10px; padding:10px 14px; background:#fafbfc; border:1px solid #e5e9eb; border-radius:4px;
+  font-size:12px; line-height:1.8; color:#4b5563; }
+.ad-rules b { color:#26343c; }
+.ad-col-head { line-height:1.4; }
+.ad-col-sub { font-size:11px; font-weight:400; color:#94a3b8; line-height:1.4; margin-top:1px; }
+.ad-progress .ad-progress-list { color:#94a3b8; font-size:12px; }
+.ad-progress .ad-progress-list:hover { color:#647177; cursor:default; }

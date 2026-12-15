@@ -53,7 +53,8 @@ window.StatisticsAnalysisView = {
     const exceptionScope = ref(null), exceptionVisible = ref(false), exceptionLoading = ref(false), exceptionError = ref('');
     const exceptionPage = ref(1), exceptions = ref({ rows: [], total: 0, page_size: 100 });
     const exceptionTitles = { receipt_rub: '实收 ₽ 待核对', receipt_cny: '实收 ¥ 待核对', pending: '收支待分摊订单',
-      unresolved: '未匹配流水', ads: '点击费待核对订单', order_ads: '按订单广告待核对', purchase: '待补采购费订单', metadata: '待补订单资料' };
+      unresolved: '未匹配流水', ads: '点击费待核对订单', order_ads: '按订单广告待核对', purchase: '待补采购费订单', metadata: '待补订单资料',
+      awaiting: '待结算订单（未进本月报表）' };
     let exceptionRequest = 0;
     const productZoom = ref(null);
     const orderQuantity = computed(() => (orderDetail.value?.products || []).reduce((sum, product) => sum + (Number(product.quantity) || 0), 0));
@@ -103,6 +104,8 @@ window.StatisticsAnalysisView = {
         { kind: 'pending', count: row.pending_rows, label: `收支待分摊 ${row.pending_rows} 单` },
         { kind: 'unresolved', count: row.unresolved_parents, label: `未匹配流水 ${row.unresolved_parents} 笔` },
         { kind: 'metadata', count: row.missing_metadata, label: `订单资料待补 ${row.missing_metadata} 单` },
+        // 待结算：还没有结算日期（没签收、没货款），不进本月报表，单独列出来让用户能查
+        { kind: 'awaiting', count: row.awaiting_settlement_orders, label: `待结算 ${row.awaiting_settlement_orders} 单` },
       ].filter((issue) => issue.count > 0);
     }
     function openExceptions(row, kind) {
