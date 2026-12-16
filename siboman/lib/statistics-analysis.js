@@ -299,6 +299,21 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       const source = entry.source || 'ozon';
       const typeId = entry.non_item_fee?.type_id == null ? null : Number(entry.non_item_fee.type_id);
       const parts = entry.item_fees?.fees || [];
+      const month = String(entry.date || '').slice(0, 7);
+      // 例外：ozon 账户级的 41/54 不能进 loose——41 已由按日分摊覆盖、54 已由逐单报表覆盖
+      const coveredElsewhere = source === 'ozon' && (typeId === 41 || typeId === 54);
+      // 主单级收单业务费：挂「两段主单号」（拆不到具体包裹）的 type 1 流水**不分摊给订单**，
+      // 一律按「费用发生日期（entry.date）」归月进主单级费用：
+      //   扣费（负数）记在扣费月、退回（正数）记在退回月，各归各的月份。
+      // 用户 2026-12-16 定；改之前这些会被 siblings 的「唯一包裹 → 归包裹」/「多包裹 → 按 SKU 分摊」吃掉。
+      // 只要这组费用里「有 type 1」就整套走主单级（不只扣部分，避免一笔流水被拆成两半）。
+      const isParentFee = /^\d+-\d+$/.test(unit) && parts.some((part) => (part.fees || []).some((fee) => Number(fee.type_id) === 1));
+      if (isParentFee) {
+        if (cents && month && unit && !coveredElsewhere) {
+          addLoose(unit, month, cents, 1, String(entry.date), false);
+        }
+        continue;
+      }
       const targets = [];
       let residual = 0;
       if (metadata.has(unit)) targets.push({ posting: unit, cents });
@@ -320,9 +335,6 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
           residual = cents - allocated;
         }
       }
-      const month = String(entry.date || '').slice(0, 7);
-      // 例外：ozon 账户级的 41/54 不能进 loose——41 已由按日分摊覆盖、54 已由逐单报表覆盖
-      const coveredElsewhere = source === 'ozon' && (typeId === 41 || typeId === 54);
       if (!targets.length) {
         // 挂不到任何一个包裹单的流水，按「单号+月份」单独成行，进「主单级费用」一起统计
         if (cents && month && unit && !coveredElsewhere) {
@@ -400,6 +412,8 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
     // 主单级、拆不到包裹的流水：明细页也要能看到，所以按「单号+月份」各生成一行虚拟记录。
     // 它们没有结算日期，归月用应计日期，订单类型标成 MONTHLY_FEE_TYPE，供页面筛选。
     for (const item of loose.values()) {
+      // 主单级收单业务费的「扣费」在 fees（负数），「退回」在 income（正数）——两个方向分开记；
+      // 同一单号同月既有扣又有退时两列都非 0，页面上「实收」= income + fees 自动抵消。
       const income = item.income / 100, fees = -item.fees / 100;
       const looseAd = item.ad ? rounded(item.ad / 100) : null;
       const receipt = rounded(income + fees - (looseAd || 0));
