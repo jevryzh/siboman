@@ -234,4 +234,49 @@ function mkProd(sku, offer_id, name, qty, price) {
   console.log('Case 12 OK: isUnsplittableStatus 黑名单正确');
 }
 
+// ============== Case 13 (v2.2.9.233): 亮片毛线 sequin ==============
+// 2PCS 单件成本 12.60 元（2 根 × 6.3）；只要金额 > 135 就拆。
+// 这里用 12 件 × 14 元 = 168 CNY（Ozon 售价）触发拆单；
+// 关键回归：拆完后 packages[0].products[0].kind === 'sequin'（而不是落到"未登记"分支）
+{
+  const SEQUIN_NAME = 'Пряжа мохер с пайетками, 2PCS';
+  const order = {
+    posting_number: '0122553733-0440-1',
+    products: [mkProd(9001, 'MOHAIR-SEQUIN-YARN-2PCS-16CAMEL', SEQUIN_NAME, 12, 14)],
+  };
+  const plan = planOrderSplit(order);
+  assert.equal(plan.skipped, false, '金额 168 > 135 必须拆');
+  assert.ok(plan.packages.length >= 2, '12 件 × 14 元至少拆 2 包');
+  for (const p of plan.packages) {
+    assert.ok(p.total_price <= SPLIT_THRESHOLD, `每包金额 ${p.total_price} ≤ ${SPLIT_THRESHOLD}`);
+    for (const pr of p.products) {
+      assert.equal(pr.kind, 'sequin', 'sequin kind 识别正确');
+      assert.equal(pr.color, '16CAMEL', '亮片色号识别正确');
+    }
+  }
+  console.log('Case 13 OK: 亮片毛线拆单 → kind=sequin 走 YARN_KINDS 路径');
+}
+
+// ============== Case 14 (v2.2.9.233): 混种 mohar + sequin → 按 kind 各自装箱 ==============
+// 验证 KIND_ORDER 从 YARN_KINDS 读之后，sequin 和 mohar 不会被混装到同一包
+{
+  const MOHAR_NAME = 'Пряжа кид мохер';
+  const SEQUIN_NAME = 'Пряжа мохер с пайетками';
+  const order = {
+    posting_number: 'TEST-mohar-sequin-mix',
+    products: [
+      mkProd(2001, 'jz-260624fwg3-4736604207-01', MOHAR_NAME, 20, 5),       // 100 CNY mohar
+      mkProd(2002, 'MOHAIR-SEQUIN-YARN-2PCS-16CAMEL', SEQUIN_NAME, 10, 14),  // 140 CNY sequin → 触发拆
+    ],
+  };
+  const plan = planOrderSplit(order);
+  assert.equal(plan.skipped, false, '总金额 240 > 135 → 拆');
+  // 每包内不能混 kind
+  for (const p of plan.packages) {
+    const kinds = new Set(p.products.map((x) => x.kind).filter((k) => k !== 'nonyarn'));
+    assert.ok(kinds.size <= 1, `每包不混 kind，但包内有 ${[...kinds].join(',')}`);
+  }
+  console.log('Case 14 OK: mohar + sequin 混种 → 按 kind 各自装箱');
+}
+
 console.log('\nAll yarn-split-planner tests passed');

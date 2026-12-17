@@ -1,10 +1,10 @@
-// Accio Work (2026-11-20) v2.2.9.229
+// Accio Work (2026-11-20) v2.2.9.229 / (2026-12-17) v2.2.9.233
 // 拆单+分包发货：把一张毛线订单拆成 N 个 packages[]，每包金额 ≤ SPLIT_THRESHOLD。
 //
 // 规则（用户确认版）：
 //   1. 只处理毛线订单（商品名含 'пряж'）
 //   2. 订单总金额 > 135 才拆，≤ 135 跳过
-//   3. 按毛线种类（kind: mohar / alpaca / mixed）分组
+//   3. 按毛线种类（kind）分组——mohar / alpaca / sequin / ...（取 YARN_KINDS 配置顺序）
 //      - 单一 kind：整单在该 kind 组内拆
 //      - 多 kind（混种）：每个 kind 独立拆，各自装箱
 //   4. 每个 kind 组内：
@@ -22,7 +22,7 @@
 
 // v2.2.9.232：拆单判定从 isYarnName 升级到 isYarnProduct，自动继承 SKU 黑名单
 // （例如 GYS-* 眼罩商品即便名字含 "пряж" 子串也不会被当成毛线进入拆单流程）。
-import { classifyColor, extractColor, isYarnProduct } from './yarn-kinds.js';
+import { classifyColor, extractColor, isYarnProduct, YARN_KINDS } from './yarn-kinds.js';
 
 export const SPLIT_THRESHOLD = 135;
 
@@ -227,8 +227,11 @@ export function planOrderSplit(order) {
     byKind.get(u.kind).push(u);
   }
   const packages = [];
-  // 顺序：mohar → alpaca → 其它毛线 → nonyarn
-  const KIND_ORDER = ['mohar', 'alpaca'];
+  // 装箱顺序：按 YARN_KINDS 配置顺序 → 未登记 kind → nonyarn
+  // v2.2.9.233：改为从 YARN_KINDS 读，和 yarn-order-sort.js / server.js 的拣货单顺序对齐
+  //   （历史：硬编码 ['mohar', 'alpaca']，新增 sequin 会落到"其它未登记"分支，
+  //    虽然能跑但顺序和拣货单不一致，所以统一到配置源）
+  const KIND_ORDER = YARN_KINDS.map((k) => k.code);
   const orderedKinds = [
     ...KIND_ORDER.filter((k) => byKind.has(k)),
     ...[...byKind.keys()].filter((k) => !KIND_ORDER.includes(k) && k !== 'nonyarn'),
