@@ -1,19 +1,18 @@
-// Accio Work (2026-11-15)
+// Accio Work (2026-11-15 / v2.2.9.233 2026-12-17)
 // 「导出毛线订单区间统计」—— 按用户指定的起止订单号区间（含首尾），
 // 聚合毛线色号数量，生成双 Sheet 的 Excel。
 //
 // Sheet1「毛线色号统计」：
 //   - 顶部 3 行标题（标题 / 区间+计数摘要 / 导出日期）
-//   - 马海毛表（色号 #NN）：色号 | 总个数(=数量×4) | 数量(个) | SKU
-//   - 数量合计（马海毛） —— 粉底
-//   - 金额（马海毛） = 数量合计 × 3.3
-//   - 羊驼毛表（色号 #W开头）：色号 | 总个数(=数量×2) | 数量(个) | SKU
-//   - 数量合计（羊驼毛） —— 粉底
-//   - 金额（羊驼毛） = 数量合计 × 4.5 —— 绿底
-//   - 总金额合计 = 两金额之和 —— 黄底
+//   - 按 YARN_KINDS 顺序逐个渲染每种毛线的子表：
+//       色号 | 总个数(=数量×kind.perQty) | 数量(个) | SKU
+//       数量合计（<label>） —— 粉底
+//       金额（<label>） = 数量合计 × kind.unitPrice
+//     子表之间空一行
+//   - 总金额合计 = 所有子表金额之和 —— 黄底
 //
 // Sheet2「毛线订单明细」：
-//   - 订单号 | 已接收时间(精确到分) | 毛线明细(#NNxM, #WNNxM)
+//   - 订单号 | 已接收时间(精确到分) | 毛线明细(#NNxM, #WNNxM, #数字字母xM)
 //   - 按接收时间降序；同时间 posting_number 升序；只列含毛线订单
 //
 // 入参：
@@ -21,43 +20,45 @@
 //           外部保证：区间内已包含首尾两单，status=cancelled 的已剔除（但计数时要知道取消数）
 //   meta:   { startPosting, endPosting, cancelledCount }
 // 返回：
-//   { buf: Buffer, summary: { validCount, cancelledCount, yarnOrderCount, moharQty, moharTotal, alpacaQty, alpacaTotal, moharAmount, alpacaAmount, totalAmount } }
+//   { buf: Buffer, summary: { validCount, cancelledCount, yarnOrderCount,
+//                             byKind: { <code>: { qty, totalCount, amount } },
+//                             moharQty, moharTotal, alpacaQty, alpacaTotal,
+//                             moharAmount, alpacaAmount, totalAmount } }
+//   （byKind 是推荐入口；mohar*/alpaca* 字段为向后兼容保留。）
 
 // fflate 延迟到 buildYarnRangeXlsx 内按需 import，避免本地无依赖时阻塞纯函数单元测试
 
 // v2.2.9.232：毛线名识别 + SKU 黑名单统一下沉到 yarn-kinds.js，
 // 本文件复用 isYarnProduct，保证拆单 / 拣货 / 区间统计规则一致。
-import { isYarnProduct as _isYarnProduct } from "./yarn-kinds.js";
+// v2.2.9.233：色号识别、种类换算、金额系数全部走 yarn-kinds.js 的 YARN_KINDS，
+// 新增亮片毛线等种类只需改配置，不需要改这里的渲染/聚合代码。
+import {
+  isYarnProduct as _isYarnProduct,
+  extractColor as _extractColor,
+  classifyColor as _classifyColor,
+  colorKind as _colorKind,
+  YARN_KINDS,
+  getYarnKindByCode,
+} from "./yarn-kinds.js";
 
-// ---------- 常量 ----------
-export const MOHAR_PER_QTY = 4;     // 马海毛：1 绞 = 4 根
-export const ALPACA_PER_QTY = 2;    // 羊驼毛：1 绞 = 2 根
-export const MOHAR_UNIT_PRICE = 3.3;
-export const ALPACA_UNIT_PRICE = 4.5;
+// ---------- 常量（v2.2.9.233：改为从 YARN_KINDS 读取，保留旧 export 名称向后兼容） ----------
+export const MOHAR_PER_QTY = getYarnKindByCode("mohar")?.perQty ?? 4;
+export const ALPACA_PER_QTY = getYarnKindByCode("alpaca")?.perQty ?? 2;
+export const MOHAR_UNIT_PRICE = getYarnKindByCode("mohar")?.unitPrice ?? 3.3;
+export const ALPACA_UNIT_PRICE = getYarnKindByCode("alpaca")?.unitPrice ?? 4.5;
 
-// ---------- 色号解析 ----------
+// ---------- 色号解析（v2.2.9.233：转发到 yarn-kinds.js 统一实现） ----------
 // offer_id 示例：
-//   jz-260624fwg3-4736604207-01   → 色号 "01"  （马海毛，#NN）
-//   ALPACA-YARN-W023-2PCS         → ❌ 这个最后一段是 "2PCS"，不是色号
-//                                   实际色号是 "W023"（倒数第二段）
-// 规则：优先取最后一段；若最后一段不是 `^\d+$` / `^W\d+$`，则向前回退一段。
+//   jz-260624fwg3-4736604207-01       → "01"      (mohar)
+//   ALPACA-YARN-W023-2PCS             → "W023"    (alpaca，末段 "2PCS" 不是色号 → 回退)
+//   MOHAIR-SEQUIN-YARN-2PCS-16CAMEL   → "16CAMEL" (sequin，v2.2.9.233 新增)
+// 规则：按 "-" 分段，从右往左找第一个能被某个 YARN_KINDS[].colorRe 识别的段。
 export function extractColor(offerId) {
-  const s = String(offerId || "").trim();
-  if (!s) return "";
-  const parts = s.split("-");
-  for (let i = parts.length - 1; i >= 0; i--) {
-    const seg = parts[i];
-    if (/^\d+$/.test(seg)) return seg;                    // 纯数字 → 马海毛色号
-    if (/^W\d+$/i.test(seg)) return seg.toUpperCase();    // W 开头 → 羊驼毛色号
-  }
-  return "";
+  return _extractColor(offerId);
 }
 
 export function colorKind(color) {
-  if (!color) return "unknown";
-  if (/^W\d+$/i.test(color)) return "alpaca";
-  if (/^\d+$/.test(color)) return "mohar";
-  return "unknown";
+  return _colorKind(color);
 }
 
 // 是否毛线商品（v2.2.9.232 起转发到 yarn-kinds.js 统一实现：
@@ -67,9 +68,8 @@ export function isYarnProduct(p) {
 }
 
 // ---------- 聚合 ----------
-// 从 orders 聚合出：
-//   - skuAgg: Map<sku, { color, kind, qty, name }>
-//   - orderDetails: [{ posting_number, in_process_at, detailText }]（只含毛线订单）
+// 聚合阶段用 classifyColor 判别 kind（而非旧的 colorKind 字符串）：
+// 这样 yarn-kinds.js 增加新种类（sequin 等）本文件自动跟随，不留 "unknown" 漏单。
 export function aggregateYarnRange(orders) {
   const skuAgg = new Map();        // sku -> { color, kind, qty, name }
   const orderDetails = [];
@@ -84,10 +84,11 @@ export function aggregateYarnRange(orders) {
       if (!isYarnProduct(p)) continue;
       const offerId = String(p.offer_id || "").trim();
       if (!offerId) continue;
-      const color = extractColor(offerId);
+      const color = _extractColor(offerId);
       if (!color) continue;
-      const kind = colorKind(color);
-      if (kind === "unknown") continue;
+      const { kind: kindCfg } = _classifyColor(color);
+      if (!kindCfg) continue;
+      const kind = kindCfg.code;
       const qty = Number(p.quantity) || 1;
 
       // 全局 SKU 聚合
@@ -125,26 +126,47 @@ export function aggregateYarnRange(orders) {
   return { skuAgg, orderDetails };
 }
 
-// 从 skuAgg 拆成马海毛行、羊驼毛行（各自按色号升序）
-export function buildSkuRows(skuAgg) {
-  const mohar = [];
-  const alpaca = [];
+// v2.2.9.233 推荐入口：从 skuAgg 按 YARN_KINDS 顺序分桶，返回 Map<code, rows[]>。
+// rows 元素：{ sku, color, qty, totalCount }
+// 每桶内按"色号升序"排序；具体排序策略按 kind 决定：
+//   - mohar：色号纯数字，按数值升序
+//   - alpaca / sequin 或其他字母色号：按字符串升序
+export function buildSkuRowsByKind(skuAgg) {
+  const byKind = new Map();
+  for (const k of YARN_KINDS) byKind.set(k.code, []);
+
   for (const [sku, agg] of skuAgg.entries()) {
-    const row = {
+    const cfg = getYarnKindByCode(agg.kind);
+    if (!cfg) continue;
+    byKind.get(cfg.code).push({
       sku,
       color: agg.color,
       qty: agg.qty,
-      totalCount: agg.kind === "mohar" ? agg.qty * MOHAR_PER_QTY : agg.qty * ALPACA_PER_QTY,
-    };
-    if (agg.kind === "mohar") mohar.push(row);
-    else if (agg.kind === "alpaca") alpaca.push(row);
+      totalCount: agg.qty * cfg.perQty,
+    });
   }
-  // 色号升序：
-  //   马海毛是纯数字，按数值升序；
-  //   羊驼毛是 W001/W023 之类，按字符串升序即可。
-  mohar.sort((a, b) => Number(a.color) - Number(b.color) || a.sku.localeCompare(b.sku, "en"));
-  alpaca.sort((a, b) => String(a.color).localeCompare(String(b.color), "en") || a.sku.localeCompare(b.sku, "en"));
-  return { mohar, alpaca };
+
+  // 每 kind 独立排序
+  for (const [code, rows] of byKind.entries()) {
+    const sampleColor = rows[0]?.color || "";
+    const isNumeric = /^\d+$/.test(sampleColor);
+    if (isNumeric) {
+      rows.sort((a, b) => Number(a.color) - Number(b.color) || a.sku.localeCompare(b.sku, "en"));
+    } else {
+      rows.sort((a, b) => String(a.color).localeCompare(String(b.color), "en") || a.sku.localeCompare(b.sku, "en"));
+    }
+  }
+  return byKind;
+}
+
+// v2.2.9.233 向后兼容：旧签名返回 { mohar, alpaca }，供外部调用方和旧测试复用。
+// 新代码请改用 buildSkuRowsByKind 以自动拿到所有 YARN_KINDS（含 sequin 等新增种类）。
+export function buildSkuRows(skuAgg) {
+  const byKind = buildSkuRowsByKind(skuAgg);
+  return {
+    mohar: byKind.get("mohar") || [],
+    alpaca: byKind.get("alpaca") || [],
+  };
 }
 
 // ---------- 时间格式化：北京时间，精确到分 ----------
@@ -272,24 +294,37 @@ function compileSheet(rows, opts = {}) {
 export async function buildYarnRangeXlsx({ orders, meta }) {
   const { zipSync, strToU8 } = await import("fflate");
   const { skuAgg, orderDetails } = aggregateYarnRange(orders);
-  const { mohar, alpaca } = buildSkuRows(skuAgg);
+  const rowsByKind = buildSkuRowsByKind(skuAgg);
 
-  // ---- 汇总数字 ----
-  const moharQty = mohar.reduce((s, r) => s + r.qty, 0);
-  const moharTotal = mohar.reduce((s, r) => s + r.totalCount, 0);
-  const alpacaQty = alpaca.reduce((s, r) => s + r.qty, 0);
-  const alpacaTotal = alpaca.reduce((s, r) => s + r.totalCount, 0);
-  const moharAmount = Math.round(moharTotal * MOHAR_UNIT_PRICE * 100) / 100;
-  const alpacaAmount = Math.round(alpacaTotal * ALPACA_UNIT_PRICE * 100) / 100;
-  const totalAmount = Math.round((moharAmount + alpacaAmount) * 100) / 100;
+  // ---- 按 kind 汇总数字 ----
+  // byKind[code] = { qty, totalCount, amount, label, rows }
+  const byKind = {};
+  let totalAmount = 0;
+  for (const cfg of YARN_KINDS) {
+    const rows = rowsByKind.get(cfg.code) || [];
+    const qty = rows.reduce((s, r) => s + r.qty, 0);
+    const totalCount = rows.reduce((s, r) => s + r.totalCount, 0);
+    const amount = Math.round(totalCount * cfg.unitPrice * 100) / 100;
+    byKind[cfg.code] = { qty, totalCount, amount, label: cfg.label, rows };
+    totalAmount += amount;
+  }
+  totalAmount = Math.round(totalAmount * 100) / 100;
   const yarnOrderCount = orderDetails.length;
 
+  // 向后兼容字段：外部如果直接读了 moharQty / alpacaAmount 等，不要炸
+  const _m = byKind.mohar || { qty: 0, totalCount: 0, amount: 0 };
+  const _a = byKind.alpaca || { qty: 0, totalCount: 0, amount: 0 };
   const summary = {
     validCount: meta.validCount || 0,
     cancelledCount: meta.cancelledCount || 0,
     yarnOrderCount,
-    moharQty, moharTotal, alpacaQty, alpacaTotal,
-    moharAmount, alpacaAmount, totalAmount,
+    byKind: Object.fromEntries(
+      Object.entries(byKind).map(([code, b]) => [code, { qty: b.qty, totalCount: b.totalCount, amount: b.amount }])
+    ),
+    // 旧字段保留
+    moharQty: _m.qty, moharTotal: _m.totalCount, moharAmount: _m.amount,
+    alpacaQty: _a.qty, alpacaTotal: _a.totalCount, alpacaAmount: _a.amount,
+    totalAmount,
   };
 
   // =========================================================
@@ -330,99 +365,71 @@ export async function buildYarnRangeXlsx({ orders, meta }) {
   // Row 4: 空
   sheet1Rows.push({ cells: [] });
 
-  // ---- 马海毛表 ----
-  // Row 5: 表头
-  sheet1Rows.push({
-    cells: [
-      { v: "色号", s: 2 },
-      { v: "总个数", s: 2 },
-      { v: "数量(个)", s: 2 },
-      { v: "SKU", s: 2 },
-    ],
-    height: 22,
-  });
+  // ---- 按 YARN_KINDS 顺序逐个渲染每种毛线的子表 ----
+  // 样式沿用历史：
+  //   - 表头 s=2，数据行 s=3（居中）+ s=7（SKU 居左）
+  //   - 数量合计行 s=4（粉底）
+  //   - 金额行：历史上马海毛用 s=8（橙底）、羊驼毛用 s=5（绿底）；
+  //     新增种类统一使用 s=5（绿底）以沿用用户熟悉的"金额行"视觉。
+  // v2.2.9.233：空桶也跳过，不渲染空表，避免视觉噪声。
+  const amountStyleByKind = { mohar: 8, alpaca: 5 };
+  let isFirstKind = true;
+  for (const cfg of YARN_KINDS) {
+    const bucket = byKind[cfg.code];
+    if (!bucket || bucket.rows.length === 0) continue;   // 当前区间没这种毛线 → 跳过
 
-  for (const r of mohar) {
+    if (!isFirstKind) {
+      // 子表之间空一行
+      sheet1Rows.push({ cells: [{ v: "" }, { v: "" }, { v: "" }, { v: "" }] });
+    }
+    isFirstKind = false;
+
+    // 表头
     sheet1Rows.push({
       cells: [
-        { v: `#${r.color}`, s: 3 },
-        { v: r.totalCount, s: 3 },
-        { v: r.qty, s: 3 },
-        { v: r.sku, s: 7 },
+        { v: "色号", s: 2 },
+        { v: "总个数", s: 2 },
+        { v: "数量(个)", s: 2 },
+        { v: "SKU", s: 2 },
       ],
+      height: 22,
     });
-  }
 
-  // 数量合计（马海毛）
-  const moharSumRow = sheet1Rows.length + 1;
-  sheet1Rows.push({
-    cells: [
-      { v: "数量合计（马海毛）", s: 4 },
-      { v: moharTotal, s: 4 },
-      { v: moharQty, s: 4 },
-      { v: "", s: 4 },
-    ],
-  });
+    // 数据行
+    for (const r of bucket.rows) {
+      sheet1Rows.push({
+        cells: [
+          { v: `#${r.color}`, s: 3 },
+          { v: r.totalCount, s: 3 },
+          { v: r.qty, s: 3 },
+          { v: r.sku, s: 7 },
+        ],
+      });
+    }
 
-  // 金额（马海毛）—— A 列留标签、B:C 合并为金额（D 列 SKU 位置留空）
-  const moharAmtRow = sheet1Rows.length + 1;
-  sheet1Rows.push({
-    cells: [
-      { v: "金额（马海毛）", s: 8 },
-      { v: moharAmount, s: 8 },
-      { v: "", s: 8 },
-      { v: "", s: 8 },
-    ],
-  });
-  merges1.push({ r1: moharAmtRow, c1: 1, r2: moharAmtRow, c2: 2 });
-
-  // ---- 两表之间空一行 ----
-  sheet1Rows.push({ cells: [{ v: "" }, { v: "" }, { v: "" }, { v: "" }] });
-
-  // ---- 羊驼毛表 ----
-  // 表头
-  sheet1Rows.push({
-    cells: [
-      { v: "色号", s: 2 },
-      { v: "总个数", s: 2 },
-      { v: "数量(个)", s: 2 },
-      { v: "SKU", s: 2 },
-    ],
-    height: 22,
-  });
-
-  for (const r of alpaca) {
+    // 数量合计
     sheet1Rows.push({
       cells: [
-        { v: `#${r.color}`, s: 3 },
-        { v: r.totalCount, s: 3 },
-        { v: r.qty, s: 3 },
-        { v: r.sku, s: 7 },
+        { v: `数量合计（${cfg.label}）`, s: 4 },
+        { v: bucket.totalCount, s: 4 },
+        { v: bucket.qty, s: 4 },
+        { v: "", s: 4 },
       ],
     });
+
+    // 金额 —— A 列留标签、B:C 合并为金额
+    const amtRow = sheet1Rows.length + 1;
+    const amtStyle = amountStyleByKind[cfg.code] || 5;
+    sheet1Rows.push({
+      cells: [
+        { v: `金额（${cfg.label}）`, s: amtStyle },
+        { v: bucket.amount, s: amtStyle },
+        { v: "", s: amtStyle },
+        { v: "", s: amtStyle },
+      ],
+    });
+    merges1.push({ r1: amtRow, c1: 1, r2: amtRow, c2: 2 });
   }
-
-  // 数量合计（羊驼毛）
-  sheet1Rows.push({
-    cells: [
-      { v: "数量合计（羊驼毛）", s: 4 },
-      { v: alpacaTotal, s: 4 },
-      { v: alpacaQty, s: 4 },
-      { v: "", s: 4 },
-    ],
-  });
-
-  // 金额（羊驼毛）—— A 列留标签、B:C 合并为金额
-  const alpacaAmtRow = sheet1Rows.length + 1;
-  sheet1Rows.push({
-    cells: [
-      { v: "金额（羊驼毛）", s: 5 },
-      { v: alpacaAmount, s: 5 },
-      { v: "", s: 5 },
-      { v: "", s: 5 },
-    ],
-  });
-  merges1.push({ r1: alpacaAmtRow, c1: 1, r2: alpacaAmtRow, c2: 2 });
 
   // 总金额合计 —— A 列留标签、B:C 合并为金额
   const totalAmtRow = sheet1Rows.length + 1;

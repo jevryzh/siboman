@@ -25,6 +25,12 @@ assert.equal(getYarnKindByCode('nonexistent'), null, '未知 code 返回 null');
 assert.equal(getYarnKindByCode('mohar').perQty, 4, '马海毛 1 绞 = 4 根');
 assert.equal(getYarnKindByCode('alpaca').perQty, 2, '羊驼毛 1 绞 = 2 根');
 
+// v2.2.9.233：亮片毛线配置
+assert.ok(getYarnKindByCode('sequin'), '亮片毛线配置存在');
+assert.equal(getYarnKindByCode('sequin').perQty, 2, '亮片毛线 1 件（卷）= 2 根');
+assert.equal(getYarnKindByCode('sequin').unitPrice, 6.3, '亮片毛线每根 6.3 元（1 件 2PCS = 12.60）');
+assert.equal(getYarnKindByCode('sequin').label, '亮片毛线', '亮片毛线中文标签');
+
 // ---------- extractColor + classifyColor ----------
 // 马海毛：offer_id 最后一段是色号
 assert.equal(extractColor('jz-260624fwg3-4736604207-01'), '01', '马海毛纯数字色号');
@@ -35,6 +41,13 @@ assert.equal(extractColor('jz-260624fwg3-4736604207-32'), '32');
 assert.equal(extractColor('ALPACA-YARN-W023-2PCS'), 'W023', '羊驼毛 W 色号（跳过 2PCS）');
 assert.equal(extractColor('alpaca-yarn-w001-5pcs'), 'W001', '大小写不敏感 + 规范化为大写');
 assert.equal(extractColor('ALPACA-YARN-W999'), 'W999', '最后一段就是 W 色号');
+
+// v2.2.9.233：亮片毛线 —— 末段为"数字+英文字母"
+assert.equal(extractColor('MOHAIR-SEQUIN-YARN-2PCS-16CAMEL'), '16CAMEL', '亮片色号 16CAMEL');
+assert.equal(extractColor('mohair-sequin-yarn-2pcs-07black'), '07BLACK', '亮片色号大小写不敏感 → 规范化大写');
+assert.equal(extractColor('MOHAIR-SEQUIN-YARN-2PCS-23WHITE'), '23WHITE');
+// 防回退误伤：末段 "2PCS" 会被旧规则当色号，必须由新色号从右扫时抢先命中
+assert.equal(extractColor('MOHAIR-SEQUIN-YARN-16CAMEL-2PCS'), '16CAMEL', '末段 2PCS 不是亮片色号，回退一段取 16CAMEL');
 
 // 边界
 assert.equal(extractColor(''), '', '空串');
@@ -63,9 +76,24 @@ const combo = classifyOfferId('ALPACA-YARN-W023-2PCS');
 assert.equal(combo.kind?.code, 'alpaca');
 assert.equal(combo.color, 'W023');
 
+// v2.2.9.233：亮片毛线 classifyColor / classifyOfferId
+const seqColor = classifyColor('16CAMEL');
+assert.equal(seqColor.kind?.code, 'sequin', '亮片色号识别');
+assert.equal(seqColor.color, '16CAMEL');
+const seqColorLower = classifyColor('07black');
+assert.equal(seqColorLower.kind?.code, 'sequin');
+assert.equal(seqColorLower.color, '07BLACK', '亮片色号小写输入规范化为大写');
+const seqCombo = classifyOfferId('MOHAIR-SEQUIN-YARN-2PCS-16CAMEL');
+assert.equal(seqCombo.kind?.code, 'sequin');
+assert.equal(seqCombo.color, '16CAMEL');
+// mohar / sequin 严格互斥：纯数字仍是 mohar、数字+1 字母不算亮片
+assert.equal(classifyColor('07').kind?.code, 'mohar', '纯数字仍归 mohar，不会被亮片正则抢走');
+assert.equal(classifyColor('16A').kind, null, '数字+1 字母不算亮片色号（需要 ≥2 字母）');
+
 // 向后兼容 colorKind（返回字符串 code）
 assert.equal(colorKind('01'), 'mohar');
 assert.equal(colorKind('W023'), 'alpaca');
+assert.equal(colorKind('16CAMEL'), 'sequin', 'v2.2.9.233 亮片 colorKind');
 assert.equal(colorKind(''), 'unknown');
 
 // ---------- isYarnName ----------

@@ -133,4 +133,57 @@ assert.equal(t, "2026-11-14 18:35", "UTC 10:35 → 北京 18:35");
 assert.equal(formatBeijingMinute(""), "");
 assert.equal(formatBeijingMinute(null), "");
 
+// 6. v2.2.9.233：亮片毛线纳入聚合 + 换算
+//    （不跑 buildYarnRangeXlsx，它依赖 fflate；Sheet1 的 byKind 汇总逻辑这里验算一遍，
+//     真实 Excel 渲染由测试服 UI 验收。）
+import("../lib/yarn-range-export.js").then(async (mod) => {
+  const { buildSkuRowsByKind, aggregateYarnRange: agg2 } = mod;
+  const { getYarnKindByCode } = await import("../lib/yarn-kinds.js");
+  const sequinOrders = [
+    {
+      posting_number: "0122553733-0440-1", in_process_at: "2026-12-16T11:00:00Z",
+      products: [
+        { offer_id: "MOHAIR-SEQUIN-YARN-2PCS-16CAMEL", name: "Пряжа мохер с пайетками", quantity: 3 },
+      ],
+    },
+    {
+      posting_number: "05955119-0254-1", in_process_at: "2026-12-16T10:00:00Z",
+      products: [
+        { offer_id: "mohair-sequin-yarn-2pcs-07black", name: "Пряжа с пайетками", quantity: 1 },
+        { offer_id: "jz-260624fwg3-4736604207-01", name: "Пряжа кид мохер", quantity: 2 },
+      ],
+    },
+  ];
+  const { skuAgg: ag2 } = agg2(sequinOrders);
+  const byKind = buildSkuRowsByKind(ag2);
+  const sequinRows = byKind.get("sequin") || [];
+  assert.equal(sequinRows.length, 2, "亮片毛线桶有 2 个 SKU");
+  const camel = sequinRows.find((r) => r.color === "16CAMEL");
+  assert.ok(camel, "找到 #16CAMEL");
+  assert.equal(camel.qty, 3, "16CAMEL 数量 3");
+  assert.equal(camel.totalCount, 6, "16CAMEL 总个数 = 3 件 × 2 根 = 6");
+  const black = sequinRows.find((r) => r.color === "07BLACK");
+  assert.ok(black, "找到 #07BLACK（小写 offer_id 也能聚合）");
+  assert.equal(black.qty, 1);
+  assert.equal(black.totalCount, 2);
+  // 常规马海毛不受影响（Sheet2 排序时间冲突无关，这里只校验聚合）
+  assert.equal((byKind.get("mohar") || []).find((r) => r.color === "01")?.qty, 2);
+
+  // 手算 Sheet1 的 byKind 汇总（跟 buildYarnRangeXlsx 内部口径一致）
+  // 亮片口径：每根 6.3，1 件 2PCS = 12.60
+  const sCfg = getYarnKindByCode("sequin");
+  const mCfg = getYarnKindByCode("mohar");
+  const sTotal = sequinRows.reduce((s, r) => s + r.totalCount, 0);
+  const sAmount = Math.round(sTotal * sCfg.unitPrice * 100) / 100;
+  assert.equal(sTotal, 8, "亮片总根数 = 6 + 2 = 8");
+  assert.equal(sAmount, 50.4, "亮片金额 = 8 根 × 6.3 = 50.40（即 4 件 × 12.60）");
+  const mRows = byKind.get("mohar") || [];
+  const mTotal = mRows.reduce((s, r) => s + r.totalCount, 0);
+  const mAmount = Math.round(mTotal * mCfg.unitPrice * 100) / 100;
+  assert.equal(mAmount, 26.4, "马海金额 = 2 件 × 4 根 × 3.3 = 26.40");
+  assert.equal(Math.round((sAmount + mAmount) * 100) / 100, 76.8, "总金额 = 50.40 + 26.40 = 76.80");
+
+  console.log("yarn range export v2.2.9.233 sequin: OK");
+});
+
 console.log("yarn range export units: OK");
