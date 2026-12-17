@@ -354,8 +354,12 @@ export function createStatisticsAnalysis({ db, assertStoreAccess, callOzon, defa
       }
     }
     for (const row of data.clickAllocs || []) {
-      const target = agg.get(row.order_number);
-      if (target) target.alloc += Number(row.cents) || 0;
+      // 广告分摊是「已花出去的钱」，与订单有没有结算流水无关：
+      // 取消单/在途单没有应计流水（agg 里没记录），但分摊照常要挂在订单上，
+      // 否则 allocated_ad_rub 为空 → receipt 算不出来 → 被误判「未完全结算」。
+      // 用户 2026-12-17 定：采购/贴单已录 + 广告分摊已覆盖 = 该单已完全结算。
+      const target = agg.get(row.order_number) || slot(row.order_number);
+      target.alloc += Number(row.cents) || 0;
     }
     return { rows: agg, loose };
   }
