@@ -4565,11 +4565,16 @@ app.post("/api/seller/products/prices/bulk", requireAuth, async (req, res, next)
     const skipped = prices.length - valid.length;
     if (!valid.length) return res.status(404).json({ success: false, error: "所选商品不在当前店铺或不存在" });
     const result = await callOzonSellerAPI("/v1/product/import/prices", {
-      prices: valid.map((p) => ({
-        offer_id: p.offer_id,
-        price: String(Number(p.price || 0)),
-        currency_code: String(p.currency_code || "RUB"),
-      })),
+      prices: valid.map((p) => {
+        // v2.2.9.234：支持透传划线价 old_price（仅当 >0 时提交，留空不改）
+        const oldP = Number(p.old_price || 0);
+        return {
+          offer_id: p.offer_id,
+          price: String(Number(p.price || 0)),
+          ...(oldP > 0 ? { old_price: String(oldP) } : {}),
+          currency_code: String(p.currency_code || "RUB"),
+        };
+      }),
     }, { storeId, userId });
     const items = Array.isArray(result?.result) ? result.result : [];
     const succeeded = items.filter((it) => !(it.errors && it.errors.length)).length;
@@ -4577,17 +4582,24 @@ app.post("/api/seller/products/prices/bulk", requireAuth, async (req, res, next)
       offer_id: it.offer_id,
       message: (it.errors || []).map((e) => e.message || e.code).join("; "),
     }));
-    // 本地同步最新价格
+    // 本地同步最新价格（v2.2.9.234：按行写入各自的售价与划线价，不再把第一行价格套给所有行）
     if (valid.length) {
-      const newPrice = Number(valid[0].price || 0);
-      const ids = valid.map((p) => String(p.offer_id));
-      await db.query(
-        `UPDATE app_products SET price = $1, marketing_seller_price = NULL, updated_at = now()
-          WHERE user_id=$2 AND store_id=$3 AND offer_id=ANY($4::text[])`,
-        [newPrice, userId, storeId, ids],
-      );
+      const ok = new Set(items.filter((it) => !(it.errors && it.errors.length)).map((it) => String(it.offer_id)));
+      for (const p of valid) {
+        const id = String(p.offer_id);
+        if (ok.size && !ok.has(id)) continue; // 该行 Ozon 报错，不同步本地
+        const oldP = Number(p.old_price || 0);
+        await db.query(
+          `UPDATE app_products SET price = $1,
+             old_price = CASE WHEN $2::numeric > 0 THEN $2::numeric ELSE old_price END,
+             marketing_seller_price = NULL, updated_at = now()
+            WHERE user_id=$3 AND store_id=$4 AND offer_id=$5`,
+          [Number(p.price || 0), oldP, userId, storeId, id],
+        );
+      }
     }
     res.json({ success: true, submitted: valid.length, succeeded, skipped, errors, result });
+
   } catch (error) {
     console.error("[prices/bulk] err:", error);
     res.status(error.statusCode || 500).json({ success: false, error: error.message, payload: error.payload || null });

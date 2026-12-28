@@ -27,7 +27,11 @@ window.ProductListView = {
     const bulkPriceDialog = Vue.reactive({
       visible: false,
       submitting: false,
-      newPrice: 0,
+      priceMode: 'value',
+      oldPriceMode: 'value',
+      newPrice: null,
+      newOldPrice: null,
+      maxPrice: null,
       rows: [],
     });
     const shops = Vue.ref([]);
@@ -286,6 +290,11 @@ window.ProductListView = {
       }
     };
 
+    // v2.2.9.234：批量改价支持「售价 / 划线价」各自按数值或按比例修改，售价可设最高价上限
+    //   - 数值模式：直接设为输入值（留空 = 不改）
+    //   - 比例模式：新值 = 当前值 × (1 + pct/100)，pct 可为负（留空 = 不改）
+    //   - 最高价：仅作用于售价，计算后若超过则截断到最高价（留空 = 不限）
+    //   - 划线价 old_price 仅在有值且大于 0 时提交；售价与划线价都没填则拒绝提交
     const openBulkPriceEditor = () => {
       if (!selectedRows.value.length) return notify.warning('请先勾选要批量改价的商品');
       bulkPriceDialog.rows = selectedRows.value.map((row) => ({
@@ -293,23 +302,71 @@ window.ProductListView = {
         store_id: row.store_id || row.storeId,
         name: row.name || row.offer_id,
         price: Number(row.price || 0),
+        old_price: Number(row.old_price || 0),
         currency_code: row.currency_code || 'RUB',
         marketing_seller_price: Number(row.marketing_seller_price || 0),
         selected: true,
       }));
-      bulkPriceDialog.newPrice = 0;
+      bulkPriceDialog.priceMode = 'value';   // value | percent
+      bulkPriceDialog.oldPriceMode = 'value';
+      bulkPriceDialog.newPrice = null;        // 售价数值 / 比例
+      bulkPriceDialog.newOldPrice = null;     // 划线价数值 / 比例
+      bulkPriceDialog.maxPrice = null;        // 售价最高价上限
       bulkPriceDialog.visible = true;
+    };
+
+    // 计算单行目标价（纯函数，便于阅读/测试）
+    const computeBulkTargets = (row, opts) => {
+      const out = { price: null, old_price: null };
+      const cur = Number(row.price || 0);
+      const curOld = Number(row.old_price || 0);
+      if (opts.newPrice != null && opts.newPrice !== '') {
+        const v = Number(opts.newPrice);
+        if (Number.isFinite(v)) {
+          let p = opts.priceMode === 'percent' ? cur * (1 + v / 100) : v;
+          if (opts.maxPrice != null && opts.maxPrice !== '' && Number(opts.maxPrice) > 0) {
+            p = Math.min(p, Number(opts.maxPrice));
+          }
+          out.price = Math.round(p * 100) / 100;
+        }
+      }
+      if (opts.newOldPrice != null && opts.newOldPrice !== '') {
+        const v = Number(opts.newOldPrice);
+        if (Number.isFinite(v)) {
+          const o = opts.oldPriceMode === 'percent' ? curOld * (1 + v / 100) : v;
+          out.old_price = Math.round(o * 100) / 100;
+        }
+      }
+      return out;
     };
 
     const saveBulkPrices = async () => {
       const rows = bulkPriceDialog.rows.filter((r) => r.selected);
-      const newPrice = Number(bulkPriceDialog.newPrice);
       if (!rows.length) return notify.warning('没有勾选要改价的商品');
-      if (!Number.isFinite(newPrice) || newPrice <= 0) return notify.warning('请输入大于 0 的新价格');
+      const hasPrice = bulkPriceDialog.newPrice != null && bulkPriceDialog.newPrice !== '';
+      const hasOld = bulkPriceDialog.newOldPrice != null && bulkPriceDialog.newOldPrice !== '';
+      if (!hasPrice && !hasOld) return notify.warning('请至少填写售价或划线价');
+      const opts = {
+        newPrice: bulkPriceDialog.newPrice,
+        priceMode: bulkPriceDialog.priceMode,
+        newOldPrice: bulkPriceDialog.newOldPrice,
+        oldPriceMode: bulkPriceDialog.oldPriceMode,
+        maxPrice: bulkPriceDialog.maxPrice,
+      };
+      // 计算每行目标值，并做有效性校验
+      const payloadRows = [];
+      for (const r of rows) {
+        const t = computeBulkTargets(r, opts);
+        if (t.price != null && t.price <= 0) return notify.warning(`${r.offer_id} 计算后的售价 ≤ 0，请检查输入`);
+        if (t.old_price != null && t.old_price < 0) return notify.warning(`${r.offer_id} 计算后的划线价为负，请检查输入`);
+        if (t.price == null && t.old_price == null) continue;
+        payloadRows.push({ ...r, target: t });
+      }
+      if (!payloadRows.length) return notify.warning('所选商品均无有效改价值');
       bulkPriceDialog.submitting = true;
       try {
         // 按店铺分组，每店一次 import/prices 批量提交（跨店铺同 SKU 价格统一）
-        const groups = rows.reduce((map, row) => {
+        const groups = payloadRows.reduce((map, row) => {
           if (!map.has(row.store_id)) map.set(row.store_id, []);
           map.get(row.store_id).push(row);
           return map;
@@ -320,7 +377,13 @@ window.ProductListView = {
           try {
             const res = await axios.post('/api/seller/products/prices/bulk', {
               store_id: storeId,
-              prices: items.map((r) => ({ offer_id: r.offer_id, price: newPrice, currency_code: r.currency_code })),
+              prices: items.map((r) => ({
+                offer_id: r.offer_id,
+                // 没算出售价的行：沿用当前售价（服务端要求 price 必填）
+                price: r.target.price != null ? r.target.price : r.price,
+                ...(r.target.old_price != null ? { old_price: r.target.old_price } : {}),
+                currency_code: r.currency_code,
+              })),
             });
             succeeded += Number(res.data?.succeeded || items.length);
             if (res.data?.errors?.length) errors.push(...res.data.errors.map((e) => `${e.offer_id}: ${e.message}`));
@@ -2025,21 +2088,45 @@ window.ProductListView = {
         </template>
       </el-dialog>
 
-      <el-dialog v-model="bulkPriceDialog.visible" title="批量改价（跨店铺同 SKU 统一价格）" width="640px" destroy-on-close>
+      <el-dialog v-model="bulkPriceDialog.visible" title="批量改价（跨店铺同 SKU 统一价格）" width="720px" destroy-on-close>
         <el-alert type="info" :closable="false" show-icon style="margin-bottom:12px">
-          勾选要改价的商品，输入新售价后批量提交 Ozon。同 SKU 在多个店铺时逐店铺提交（服务端按店铺分组），改价后本地同步并清除促销标记。
+          勾选要改价的商品，可分别设置售价与划线价：按数值直接设定，或按当前值的百分比增减（如 -10 表示降 10%）。售价可设最高价上限，超过则截到上限。留空表示不改。提交后逐店铺提交 Ozon。
         </el-alert>
-        <div style="display:flex; align-items:center; gap:12px; margin-bottom:14px">
-          <span style="font-weight:700; color:#0f172a; white-space:nowrap">新售价（{{ bulkPriceDialog.rows[0]?.currency_code || 'RUB' }}）</span>
-          <el-input-number v-model="bulkPriceDialog.newPrice" :min="1" :precision="2" :step="1" style="width:180px" />
-          <span style="font-size:12px; color:#94a3b8">将覆盖所选商品当前价</span>
+        <div style="display:flex; flex-direction:column; gap:10px; margin-bottom:14px">
+          <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap">
+            <span style="font-weight:700; color:#0f172a; white-space:nowrap; width:120px">售价（{{ bulkPriceDialog.rows[0]?.currency_code || 'RUB' }}）</span>
+            <el-radio-group v-model="bulkPriceDialog.priceMode" size="small">
+              <el-radio-button label="value">按数值</el-radio-button>
+              <el-radio-button label="percent">按比例 %</el-radio-button>
+            </el-radio-group>
+            <el-input-number v-model="bulkPriceDialog.newPrice" :controls="false" :precision="2" :placeholder="bulkPriceDialog.priceMode === 'percent' ? '如 -10' : '新售价'" style="width:160px" />
+          </div>
+          <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap">
+            <span style="font-weight:700; color:#0f172a; white-space:nowrap; width:120px">售价最高价</span>
+            <el-input-number v-model="bulkPriceDialog.maxPrice" :min="0" :controls="false" :precision="2" placeholder="不限" style="width:160px" />
+            <span style="font-size:12px; color:#94a3b8">仅限制售价，计算后超过则截到此值</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap">
+            <span style="font-weight:700; color:#0f172a; white-space:nowrap; width:120px">划线价（{{ bulkPriceDialog.rows[0]?.currency_code || 'RUB' }}）</span>
+            <el-radio-group v-model="bulkPriceDialog.oldPriceMode" size="small">
+              <el-radio-button label="value">按数值</el-radio-button>
+              <el-radio-button label="percent">按比例 %</el-radio-button>
+            </el-radio-group>
+            <el-input-number v-model="bulkPriceDialog.newOldPrice" :controls="false" :precision="2" :placeholder="bulkPriceDialog.oldPriceMode === 'percent' ? '如 10' : '新划线价'" style="width:160px" />
+          </div>
         </div>
         <el-table :data="bulkPriceDialog.rows" max-height="360" border size="small" style="width:100%">
           <el-table-column type="selection" width="44" :selectable="() => true" @selection-change="(rows) => { bulkPriceDialog.rows.forEach(r => r.selected = rows.includes(r)); }" />
           <el-table-column label="货号" min-width="150" show-overflow-tooltip prop="offer_id" />
-          <el-table-column label="商品" min-width="180" show-overflow-tooltip prop="name" />
-          <el-table-column label="当前价" width="100" align="right">
+          <el-table-column label="商品" min-width="160" show-overflow-tooltip prop="name" />
+          <el-table-column label="当前售价" width="100" align="right">
             <template #default="{ row }">{{ row.currency_code }} {{ Number(row.price).toFixed(2) }}</template>
+          </el-table-column>
+          <el-table-column label="当前划线价" width="110" align="right">
+            <template #default="{ row }">
+              <span v-if="row.old_price > 0">{{ row.currency_code }} {{ Number(row.old_price).toFixed(2) }}</span>
+              <span v-else style="color:#c0c4cc">-</span>
+            </template>
           </el-table-column>
           <el-table-column label="促销价" width="100" align="right">
             <template #default="{ row }">
