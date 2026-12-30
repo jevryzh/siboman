@@ -17755,9 +17755,17 @@ app.post("/api/seller/orders/yarn-picklist-export", requireAuth, async (req, res
         SELECT u.posting_number AS pn,
                COALESCE(u.display_status, u.status, '') AS status,
                COALESCE(p->>'offer_id','') AS offer_id,
+               COALESCE(MAX(CASE WHEN p->>'name' ~ '#\\s*[0-9]+\\s*$' THEN p->>'name' END),
+                        MAX(apm.name), MAX(p->>'name'), '') AS name,
                SUM(COALESCE((p->>'quantity')::int, 1))::int AS qty
           FROM unique_postings u
           CROSS JOIN LATERAL jsonb_array_elements(COALESCE(u.payload->'products','[]'::jsonb)) p
+          LEFT JOIN LATERAL (
+            SELECT ap.name FROM app_products ap
+             WHERE ap.offer_id = p->>'offer_id' AND ap.store_id = ANY($1::uuid[])
+             ORDER BY (ap.name ~ '#\\s*[0-9]+\\s*$') DESC
+             LIMIT 1
+          ) apm ON true
          WHERE COALESCE(p->>'name','') ILIKE '%пряж%'
            AND COALESCE(p->>'offer_id','') <> ''
          GROUP BY 1, 2, 3`,
@@ -17771,7 +17779,7 @@ app.post("/api/seller/orders/yarn-picklist-export", requireAuth, async (req, res
     const perOrder = new Map();
     for (const row of skuRes.rows) {
       const pn = String(row.pn);
-      const { kind, color } = classifyYarnColor(extractYarnColor(row.offer_id));
+      const { kind, color } = classifyYarnColor(extractYarnColor(row.offer_id, row.name));
       const slot = perOrder.get(pn) || { byKind: new Map(), unknownQty: 0, isCancelled: false };
       if (isCancelledStatus(row.status)) slot.isCancelled = true;
       if (!kind) {
@@ -18047,9 +18055,17 @@ app.post("/api/seller/orders/yarn-sorted-postings", requireAuth, async (req, res
         )
         SELECT u.posting_number AS pn,
                COALESCE(p->>'offer_id','') AS offer_id,
+               COALESCE(MAX(CASE WHEN p->>'name' ~ '#\\s*[0-9]+\\s*$' THEN p->>'name' END),
+                        MAX(apm.name), MAX(p->>'name'), '') AS name,
                SUM(COALESCE((p->>'quantity')::int, 1))::int AS qty
           FROM unique_postings u
           CROSS JOIN LATERAL jsonb_array_elements(COALESCE(u.payload->'products','[]'::jsonb)) p
+          LEFT JOIN LATERAL (
+            SELECT ap.name FROM app_products ap
+             WHERE ap.offer_id = p->>'offer_id' AND ap.store_id = ANY($1::uuid[])
+             ORDER BY (ap.name ~ '#\\s*[0-9]+\\s*$') DESC
+             LIMIT 1
+          ) apm ON true
          WHERE COALESCE(p->>'name','') ILIKE '%пряж%'
            AND COALESCE(p->>'offer_id','') <> ''
            AND COALESCE(u.display_status, u.status, '') !~* '^cancell?ed'
@@ -18059,7 +18075,7 @@ app.post("/api/seller/orders/yarn-sorted-postings", requireAuth, async (req, res
     const perOrder = new Map();
     for (const row of skuRows.rows) {
       const pn = String(row.pn);
-      const { kind, color } = classifyYarnColor(extractYarnColor(row.offer_id));
+      const { kind, color } = classifyYarnColor(extractYarnColor(row.offer_id, row.name));
       const slot = perOrder.get(pn) || { kindSet: new Set(), colors: [], totalQty: 0, colorCount: 0 };
       if (kind) {
         slot.kindSet.add(kind.code);
@@ -18147,9 +18163,17 @@ app.post("/api/seller/orders/yarn-labels", requireAuth, async (req, res, next) =
         )
         SELECT u.posting_number AS pn,
                COALESCE(p->>'offer_id','') AS offer_id,
+               COALESCE(MAX(CASE WHEN p->>'name' ~ '#\\s*[0-9]+\\s*$' THEN p->>'name' END),
+                        MAX(apm.name), MAX(p->>'name'), '') AS name,
                SUM(COALESCE((p->>'quantity')::int, 1))::int AS qty
           FROM unique_postings u
           CROSS JOIN LATERAL jsonb_array_elements(COALESCE(u.payload->'products','[]'::jsonb)) p
+          LEFT JOIN LATERAL (
+            SELECT ap.name FROM app_products ap
+             WHERE ap.offer_id = p->>'offer_id' AND ap.store_id = ANY($1::uuid[])
+             ORDER BY (ap.name ~ '#\\s*[0-9]+\\s*$') DESC
+             LIMIT 1
+          ) apm ON true
          WHERE COALESCE(p->>'name','') ILIKE '%пряж%'
            AND COALESCE(p->>'offer_id','') <> ''
            AND COALESCE(u.display_status, u.status, '') !~* '^cancell?ed'
@@ -18159,7 +18183,7 @@ app.post("/api/seller/orders/yarn-labels", requireAuth, async (req, res, next) =
     const perOrder = new Map();
     for (const row of skuRows.rows) {
       const pn = String(row.pn);
-      const { kind, color } = classifyYarnColor(extractYarnColor(row.offer_id));
+      const { kind, color } = classifyYarnColor(extractYarnColor(row.offer_id, row.name));
       const slot = perOrder.get(pn) || { kindSet: new Set(), colors: [], totalQty: 0, colorCount: 0 };
       if (kind) {
         slot.kindSet.add(kind.code);

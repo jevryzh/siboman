@@ -93,7 +93,8 @@ function flattenToUnits(products) {
     let kind = 'nonyarn';
     let color = '';
     if (is_yarn) {
-      const raw = extractColor(offer_id);
+      // v2.2.9.235：name 传入 → 商品名结尾 #数字 优先于 offer_id 扫描
+      const raw = extractColor(offer_id, name);
       const cls = classifyColor(raw);
       kind = cls.kind?.code || 'unknown';
       color = cls.color || raw || '';

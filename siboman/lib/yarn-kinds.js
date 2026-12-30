@@ -114,7 +114,28 @@ export function getYarnKindByCode(code) {
 //   jz-260624fwg3-4736604207-01        → "01"   (mohar)
 //   ALPACA-YARN-W023-2PCS              → "W023" (alpaca, 最后一段 "2PCS" 不是合法色号 → 回退一段)
 // 规则：按 "-" 分段，从右往左找第一个能被某个 kind.colorRe 识别的段作为色号。
-export function extractColor(offerId) {
+//
+// v2.2.9.235：部分店铺（Three Latte）的 offer_id 末段是 SKU 数字而非色号，
+//   例如 GM260920ivhn-5639774412 会被 mohar 的 /^\d+$/ 误当色号。
+//   这些商品的真实色号写在商品名结尾的 "#数字"，如
+//   "Пряжа кид мохер,ЧЁРНЫЙ, 4 мотка,#21" → 色号 21。
+//   因此 extractColor(offerId, name)：name 结尾的 #色号 优先；取不到再退回 offer_id 扫描。
+//   其它店铺商品名不以 #数字 结尾，行为与原来完全一致。
+const NAME_HASH_TAIL_RE = /#\s*([^\s#,]+)\s*$/;
+
+// 从商品名结尾取 "#色号"；只有当 token 能被现有 YARN_KINDS 规则识别时才采纳。
+export function extractColorFromName(name) {
+  const m = NAME_HASH_TAIL_RE.exec(String(name || "").trim());
+  if (!m) return "";
+  const token = m[1];
+  const { kind } = classifyColor(token);
+  if (!kind) return "";
+  return kind.colorFmt(token);
+}
+
+export function extractColor(offerId, name) {
+  const fromName = extractColorFromName(name);
+  if (fromName) return fromName;
   const s = String(offerId || "").trim();
   if (!s) return "";
   const parts = s.split("-");
@@ -139,9 +160,10 @@ export function classifyColor(color) {
   return { kind: null, color: c };
 }
 
-// 从 offer_id 直接到 { kind, color }
-export function classifyOfferId(offerId) {
-  return classifyColor(extractColor(offerId));
+// 从 offer_id（可选商品名）直接到 { kind, color }
+// v2.2.9.235：name 传入时，名称结尾 "#数字" 优先于 offer_id 扫描
+export function classifyOfferId(offerId, name) {
+  return classifyColor(extractColor(offerId, name));
 }
 
 // 商品名是否含毛线关键词（俄文 пряж；带词边界，不会被 напряжения 等词误伤）

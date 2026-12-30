@@ -22,7 +22,7 @@ function aggregatePicklist(skuRows) {
   const perOrder = new Map();
   for (const row of skuRows) {
     const pn = String(row.pn);
-    const { kind, color } = classifyYarnColor(extractYarnColor(row.offer_id));
+    const { kind, color } = classifyYarnColor(extractYarnColor(row.offer_id, row.name));
     const slot = perOrder.get(pn) || { byKind: new Map(), unknownQty: 0 };
     if (!kind) {
       slot.unknownQty += Number(row.qty) || 0;
@@ -123,3 +123,45 @@ assert.equal(m1.colorQty, '01×2');
 
 console.log('yarn picklist aggregation (kind grouping): OK');
 console.log('sorted order:', sorted.map(r => `${r.pn}[${r.kind}]${r.colorQty}`).join(' | '));
+
+// ---------- v2.2.9.235：Three Latte 店铺 —— 色号取商品名结尾 #数字 ----------
+// 真实样本：offer_id GM260920ivhn-5639774412，名称 "Пряжа кид мохер,ЧЁРНЫЙ, 4 мотка,#21"
+// 旧逻辑把 offer_id 末段 5639774412 当 mohar 色号 → Color×Qty 显示 "5639774412×1"
+const tlRows = [
+  {
+    pn: '0137333538-0297-2',
+    offer_id: 'GM260920ivhn-5639774412',
+    name: 'Пряжа кид мохер,ЧЁРНЫЙ, 4 мотка,#21',
+    qty: 1,
+  },
+  {
+    pn: '0267663162-0154-1',
+    offer_id: 'GM260920ivhn-5639774859',
+    name: 'Пряжа кид мохер,КОРОЛЕВСКИЙСИНИЙ, 4 мотка,#22',
+    qty: 1,
+  },
+  {
+    // 同单两种色号 → 都应聚到 mohar，用 "/" 连接
+    pn: '67866614-0325-1',
+    offer_id: 'GM260920ivhn-5639773540',
+    name: 'Пряжа кид мохер,СИНЕ-СЕРЫЙ, 4 мотка,#12',
+    qty: 2,
+  },
+  {
+    pn: '67866614-0325-1',
+    offer_id: 'GM260920ivhn-5639775451',
+    name: 'Пряжа кид мохер,БОРДОВЫЙ, 4 мотка,#18',
+    qty: 1,
+  },
+];
+const tlSorted = aggregatePicklist(tlRows);
+const byPn = (pn) => tlSorted.find((r) => r.pn === pn);
+const t1 = byPn('0137333538-0297-2');
+assert.ok(t1, 'Three Latte 单应进入拣货单');
+assert.equal(t1.kind, 'mohar', 'Three Latte 毛线归 mohar');
+assert.equal(t1.colorQty, '21×1', 'Color×Qty 取名称结尾 #21，而不是 offer_id 末段 SKU 数字');
+assert.equal(byPn('0267663162-0154-1').colorQty, '22×1', '第二单 #22');
+const t3 = byPn('67866614-0325-1');
+assert.equal(t3.colorQty, '12×2/18×1', '同单两色号按色号升序 "/" 连接，数量分别累加');
+assert.equal(t3.total_qty, 3, 'total_qty = 2 + 1');
+console.log('yarn picklist Three Latte (#tail color): OK');

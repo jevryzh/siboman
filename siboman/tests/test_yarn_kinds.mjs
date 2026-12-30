@@ -96,6 +96,44 @@ assert.equal(colorKind('W023'), 'alpaca');
 assert.equal(colorKind('16CAMEL'), 'sequin', 'v2.2.9.233 亮片 colorKind');
 assert.equal(colorKind(''), 'unknown');
 
+// ---------- v2.2.9.235：商品名结尾 "#数字" 优先于 offer_id ----------
+// Three Latte 的 offer_id 末段是 SKU 数字（GM260920ivhn-5639774412），
+// 旧逻辑会把 5639774412 当成 mohar 色号 → Color×Qty 显示成 SKU 号。
+import { extractColorFromName } from '../lib/yarn-kinds.js';
+assert.equal(extractColorFromName('Пряжа кид мохер,ЧЁРНЫЙ, 4 мотка,#21'), '21', '名称结尾 #21');
+assert.equal(extractColorFromName('Пряжа кид мохер, СВЕТЛО-РОЗОВЫЙ, 4 мотка,#02'), '02', '保留前导 0');
+assert.equal(extractColorFromName('Пряжа кид мохер,БОРДОВЫЙ'), '', '名称无 #数字 → 空');
+assert.equal(extractColorFromName('Толстый шнур, пряжа для вязания'), '', '无 # 前缀 → 空');
+assert.equal(extractColorFromName('3 Прозрачных Мешка Для Хранения Пряжи'), '', '无 # → 空');
+
+// 名称优先：即使 offer_id 末段是纯数字（会被 mohar 正则匹配），也取名称里的 #数字
+assert.equal(
+  extractColor('GM260920ivhn-5639774412', 'Пряжа кид мохер,ЧЁРНЫЙ, 4 мотка,#21'),
+  '21',
+  'offer_id 末段是 SKU 数字，名称 #21 优先'
+);
+// 其它店铺商品名无 #数字 → 退回原 offer_id 规则，行为不变
+assert.equal(
+  extractColor('jz-260624fwg3-4736604207-01', 'Пряжа кид мохер,БОРДОВЫЙ'),
+  '01',
+  '其它店铺退回 offer_id 规则，不受影响'
+);
+// 名称 # 后面跟了识别不了的 token → 不采纳，继续退回 offer_id
+assert.equal(
+  extractColor('jz-260624fwg3-4736604207-18', 'Пряжа кид мохер, #КРАСНЫЙ'),
+  '18',
+  '#后面的 token 不匹配任何 kind → 退回 offer_id'
+);
+// 分类链：classifyOfferId(offer, name) 也能走名称优先
+assert.equal(
+  classifyOfferId('GM260920ivhn-5639774412', 'Пряжа кид мохер,ЧЁРНЫЙ, 4 мотка,#21').kind?.code,
+  'mohar'
+);
+assert.equal(
+  classifyOfferId('GM260920ivhn-5639774412', 'Пряжа кид мохер,ЧЁРНЫЙ, 4 мотка,#21').color,
+  '21'
+);
+
 // ---------- isYarnName ----------
 assert.equal(isYarnName('Пряжа кид мохер,БОРДОВЫЙ'), true, '俄文 пряж 关键词');
 assert.equal(isYarnName('ПРЯЖА из шерсти альпаки'), true, '大小写不敏感');

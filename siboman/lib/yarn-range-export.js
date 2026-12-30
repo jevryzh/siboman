@@ -53,8 +53,9 @@ export const ALPACA_UNIT_PRICE = getYarnKindByCode("alpaca")?.unitPrice ?? 4.5;
 //   ALPACA-YARN-W023-2PCS             → "W023"    (alpaca，末段 "2PCS" 不是色号 → 回退)
 //   MOHAIR-SEQUIN-YARN-2PCS-16CAMEL   → "16CAMEL" (sequin，v2.2.9.233 新增)
 // 规则：按 "-" 分段，从右往左找第一个能被某个 YARN_KINDS[].colorRe 识别的段。
-export function extractColor(offerId) {
-  return _extractColor(offerId);
+// v2.2.9.235：name 传入时，商品名结尾 "#数字" 优先（Three Latte 的 offer_id 末段是 SKU 数字）。
+export function extractColor(offerId, name) {
+  return _extractColor(offerId, name);
 }
 
 export function colorKind(color) {
@@ -84,7 +85,7 @@ export function aggregateYarnRange(orders) {
       if (!isYarnProduct(p)) continue;
       const offerId = String(p.offer_id || "").trim();
       if (!offerId) continue;
-      const color = _extractColor(offerId);
+      const color = _extractColor(offerId, p.name);
       if (!color) continue;
       const { kind: kindCfg } = _classifyColor(color);
       if (!kindCfg) continue;
